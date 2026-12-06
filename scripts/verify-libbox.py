@@ -101,6 +101,7 @@ def verify(path: Path) -> list[str]:
                 "CommandServer": {
                     ("<init>", "(Lio/nekohasekai/libbox/CommandServerHandler;Lio/nekohasekai/libbox/PlatformInterface;)V"),
                     ("bridgeRoutingMode", "()Ljava/lang/String;"),
+                    ("bridgeCloseWithTrafficTotals", "()Lio/nekohasekai/libbox/StatusMessage;"),
                     ("newBridgeProber", "()Lio/nekohasekai/libbox/BridgeProber;"),
                     ("bridgeURLTest", "(Ljava/lang/String;Ljava/lang/String;J)J"),
                     ("start", "()V"),

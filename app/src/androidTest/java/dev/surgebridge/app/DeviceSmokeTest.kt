@@ -48,6 +48,7 @@ class DeviceSmokeTest {
         val checks = JSONArray()
         val report = JSONObject().put("runId", runId).put("passed", false).put("checks", checks)
         var importedId: String? = null
+        var secondId: String? = null
         val sourceName = "smoke-$runId.conf"
         try {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -57,7 +58,6 @@ class DeviceSmokeTest {
                 val alphaUid = model.screen.value.apps.first { it.packageName == alpha }.uid
                 val betaUid = model.screen.value.apps.first { it.packageName == beta }.uid
                 assertNotEquals("Probe applications must have different Linux UIDs", alphaUid, betaUid)
-                requireNotNull(device.wait(Until.findObject(By.text("配置")), 10000)) { "Configuration tab is absent" }.click()
                 val importButton = device.wait(Until.findObject(By.text("导入配置")), 10000)
                     ?: error("Normal configuration import button is absent")
                 importButton.click()
@@ -83,11 +83,16 @@ class DeviceSmokeTest {
                 importedId = state.selected!!.id
                 checks.put(JSONObject().put("check", "normal_import").put("passed", true))
                 val needsConsent = VpnService.prepare(app) != null
-                requireNotNull(device.wait(Until.findObject(By.text("连接")), 10000)) { "Connection tab is absent" }.click()
-                device.waitForIdle()
-                val connectButton = device.findObjects(By.text("连接")).minByOrNull { it.visibleBounds.top }
-                    ?: error("Connection button is absent")
-                connectButton.click()
+                requireNotNull(device.wait(Until.findObject(By.text(sourceName)), 5000)).click()
+                requireNotNull(device.wait(Until.findObject(By.text("配置管理")), 5000))
+                device.pressBack()
+                check(device.wait(Until.gone(By.text("兼容报告")), 5000))
+                waitUntil("connect from home") {
+                    try {
+                        val bounds = device.findObject(By.text("连接"))?.visibleBounds
+                        bounds != null && !bounds.isEmpty && device.click(bounds.centerX(), bounds.centerY())
+                    } catch (_: StaleObjectException) { false }
+                }
                 if (needsConsent) {
                     assertTrue("Android VPN permission dialog did not appear", device.wait(Until.hasObject(By.pkg("com.android.vpndialogs")), 10000))
                     val approve = device.wait(Until.findObject(By.res("android:id/button1")), 5000)
@@ -97,7 +102,11 @@ class DeviceSmokeTest {
                 }
                 awaitConnected()
                 checks.put(JSONObject().put("check", "native_vpn_start").put("passed", true))
+                verifyRunningNotification(app, sourceName, RoutingMode.RULE_BASED)
+                verifyNotificationOpensHome(device)
                 verifyProxyHealth(model, checks)
+                checkTransferTotals(app, allow, httpPort, proxy = false)
+                checks.put(JSONObject().put("check", "direct_speed_totals_and_notification").put("passed", true))
 
                 probe(runId, "baseline-alpha", alpha, "http://$allow:$httpPort/probe/$runId", true, checks)
                 probe(runId, "baseline-beta", beta, "http://$allow:$httpPort/probe/$runId", true, checks)
@@ -141,9 +150,20 @@ class DeviceSmokeTest {
                 inspectDashboardAndTraffic(device, app, allow)
                 checks.put(JSONObject().put("check", "dashboard_and_traffic_ui").put("passed", true))
 
+                checkTransferTotals(app, allow, httpPort, proxy = true)
+                checkTotalsAfterHistoryEviction(allow, httpPort)
+                checks.put(JSONObject().put("check", "proxied_totals_and_520_closed_connections").put("passed", true))
                 model.disconnect()
                 awaitStopped()
+                verifyStoppedNotification(app)
+                val last = CoreController.trafficStats.value
+                assertTrue(last.hasSession && !last.running && last.partialBoot && last.sessionDownload > 0)
+                val second = model.screen.value.selected!!.copy(id = java.util.UUID.randomUUID().toString(), name = "second-$sourceName")
+                dev.surgebridge.app.data.ProfileStore(app).save(second)
+                secondId = second.id
                 runBlocking {
+                    model.chooseProfile(second.id).join()
+                    assertEquals(second.id, model.screen.value.selected?.id)
                     model.setAppPolicy(alpha, "Controlled SS").join()
                     model.setAppPolicy(beta, "REJECT").join()
                 }
@@ -152,6 +172,10 @@ class DeviceSmokeTest {
                     model.connect().join()
                 }
                 awaitConnected()
+                awaitUsage("new session preserves reboot totals") {
+                    val now = CoreController.trafficStats.value
+                    now.running && now.sessionDownload < last.sessionDownload && now.bootDownload >= last.bootDownload
+                }
                 probe(runId, "app-alpha", alpha, "http://$allow:$httpPort/probe/$runId", true, checks)
                 probe(runId, "app-beta", beta, "http://$allow:$httpPort/probe/$runId", false, checks)
                 probe(runId, "app-over-domain", alpha, "http://$block:$httpPort/probe/$runId", true, checks)
@@ -176,7 +200,7 @@ class DeviceSmokeTest {
             report.put("runtimeState", CoreController.state.value.toString())
             report.put("runtimeLogs", JSONArray(CoreController.logs.value.map { it.message }))
             File(app.filesDir, "device-smoke-result.json").writeText(report.toString(2))
-            importedId?.let { File(app.noBackupFilesDir, "profiles/$it.enc").delete() }
+            for (id in listOfNotNull(importedId, secondId)) File(app.noBackupFilesDir, "profiles/$id.enc").delete()
         }
     }
 
@@ -253,7 +277,8 @@ class DeviceSmokeTest {
 
     private fun probe(runId: String, suffix: String, packageName: String, url: String, expected: Boolean, checks: JSONArray) {
         val id = "$runId-$suffix"
-        val command = "am start -W -n $packageName/dev.surgebridge.probe.ProbeActivity --es requestId $id --es url $url"
+        // A finishing probe can still receive onNewIntent for the next request. Start a fresh test process.
+        val command = "am start -S -W -n $packageName/dev.surgebridge.probe.ProbeActivity --es requestId $id --es url $url"
         val launched = device.executeShellCommand(command)
         check(!launched.contains("Error:")) { "Cannot launch probe: $launched" }
         var result: JSONObject? = null

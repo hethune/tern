@@ -2,11 +2,13 @@ package dev.surgebridge.app
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -16,15 +18,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -32,24 +36,54 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.surgebridge.app.runtime.CoreController
 import dev.surgebridge.core.*
 
+private enum class Page { Home, Traffic, Apps, Profiles }
+
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val ACTION_SHOW_HOME = "dev.surgebridge.app.SHOW_HOME"
+    }
+
+    private var page by mutableStateOf(Page.Home)
+    private var homeVisit by mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        page = Page.entries.firstOrNull { it.name == savedInstanceState?.getString("page") } ?: Page.Home
+        if (savedInstanceState == null) handleNavigation(intent)
         setContent {
-            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) { BridgeApp() }
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                BridgeApp(page, homeVisit, onNavigate = { page = it })
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleNavigation(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("page", page.name)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun handleNavigation(intent: Intent) {
+        if (intent.action == ACTION_SHOW_HOME) {
+            page = Page.Home
+            homeVisit++
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun BridgeApp(vm: BridgeViewModel = viewModel()) {
+@Composable private fun BridgeApp(page: Page, homeVisit: Int, onNavigate: (Page) -> Unit, vm: BridgeViewModel = viewModel()) {
     val state by vm.screen.collectAsStateWithLifecycle()
     val runtime by vm.runtime.collectAsStateWithLifecycle()
-    var tab by rememberSaveable { mutableIntStateOf(0) }
-    var replacement by remember { mutableStateOf(false) }
-    var resourceReference by remember { mutableStateOf("") }
-    var resourceDialog by remember { mutableStateOf(false) }
+    BackHandler(enabled = page != Page.Home) { onNavigate(Page.Home) }
+    var replacement by rememberSaveable { mutableStateOf(false) }
+    var resourceReference by rememberSaveable { mutableStateOf("") }
+    var resourceDialog by rememberSaveable(page) { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val connected = runtime.status in listOf(CoreController.Status.RUNNING, CoreController.Status.STARTING, CoreController.Status.STOPPING)
     val profilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -71,12 +105,21 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-    val tabs = listOf("连接", "配置", "策略", "App", "流量")
-    val icons = listOf(Icons.Default.Home, Icons.Default.Settings, Icons.Default.Share, Icons.Default.Menu, Icons.Default.Search)
-    Scaffold(topBar = { TopAppBar(title = { Text("Surge Bridge") }) }, bottomBar = {
+    val tabs = listOf(Page.Home to "首页", Page.Traffic to "流量", Page.Apps to "App")
+    val icons = listOf(Icons.Default.Home, Icons.Default.Search, Icons.Default.Menu)
+    Scaffold(topBar = {
+        TopAppBar(title = { Text(if (page == Page.Profiles) "配置管理" else "Surge Bridge") },
+            navigationIcon = {
+                if (page == Page.Profiles) IconButton(onClick = { onNavigate(Page.Home) }) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回首页")
+                }
+            })
+    }, bottomBar = {
         NavigationBar {
-            tabs.forEachIndexed { index, text ->
-                NavigationBarItem(selected = tab == index, onClick = { tab = index }, icon = { Icon(icons[index], contentDescription = null) }, label = { Text(text) })
+            tabs.forEachIndexed { index, (target, label) ->
+                NavigationBarItem(selected = page == target || (page == Page.Profiles && target == Page.Home),
+                    onClick = { onNavigate(target) }, icon = { Icon(icons[index], contentDescription = null) },
+                    label = { Text(label) })
             }
         }
     }) { padding ->
@@ -90,47 +133,19 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            when (tab) {
-                0 -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    item {
-                        Text(when (runtime.status) {
-                            CoreController.Status.STOPPED -> "未连接"
-                            CoreController.Status.STARTING -> "正在连接"
-                            CoreController.Status.RUNNING -> "已连接"
-                            CoreController.Status.STOPPING -> "正在断开"
-                            CoreController.Status.ERROR -> "连接失败"
-                        }, style = MaterialTheme.typography.headlineLarge)
-                        Text(state.selected?.name ?: "导入 Surge 配置开始使用")
-                        if (runtime.message.isNotEmpty()) Text(runtime.message, color = MaterialTheme.colorScheme.error)
-                    }
-                    item {
-                        if (state.selected == null && !connected) {
-                            Button(enabled = !state.busy, modifier = Modifier.fillMaxWidth(), onClick = {
-                                replacement = false
-                                profilePicker.launch(arrayOf("*/*"))
-                            }) { Text("导入配置") }
-                        } else Button(enabled = !state.busy && (connected || state.compiled != null), onClick = {
+            when (page) {
+                Page.Home -> key(homeVisit) {
+                    HomePage(state, connected, runtime, vm,
+                        onProfiles = { onNavigate(Page.Profiles) },
+                        onImport = { replacement = false; profilePicker.launch(arrayOf("*/*")) },
+                        onToggleVpn = {
                             if (connected) vm.disconnect() else {
                                 val intent = VpnService.prepare(context)
                                 if (intent != null) vpnPermission.launch(intent) else vm.connect()
                             }
-                        }, modifier = Modifier.fillMaxWidth()) { Text(if (connected) "断开连接" else "连接") }
-                    }
-                    item {
-                        val mode = if (runtime.status == CoreController.Status.RUNNING) runtime.mode else state.selected?.overrides?.mode ?: RoutingMode.RULE_BASED
-                        val target = if (runtime.status == CoreController.Status.RUNNING) runtime.globalTarget else state.selected?.overrides?.globalTarget
-                        InfoCard("路由模式 · " + mode.displayName, mode.description(target))
-                        if (runtime.reconnectRequired) TextButton(onClick = { vm.retryModeReconnect() }) { Text("重试断开旧连接") }
-                    }
-                    state.profile?.let { profile ->
-                        item { InfoCard("当前配置", "${profile.proxies.size} 个节点 · ${profile.groups.size} 个策略组 · ${profile.rules.size} 条规则") }
-                    }
-                    if (connected) item {
-                        OutlinedButton(onClick = { vm.closeConnections() }) { Text("断开现有连接，重新匹配策略") }
-                    }
-                    item { Text("配置与 App 规则修改前请先断开。策略组手动选择可以在连接期间切换。", style = MaterialTheme.typography.bodySmall) }
+                        })
                 }
-                1 -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Page.Profiles -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     item { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(enabled = !connected && !state.busy, onClick = { replacement = false; profilePicker.launch(arrayOf("*/*")) }) { Text("导入配置") }
                         OutlinedButton(enabled = !connected && !state.busy && state.selected != null, onClick = { replacement = true; profilePicker.launch(arrayOf("*/*")) }) { Text("重新导入") }
@@ -141,6 +156,11 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     if (state.selected != null) {
+                        if (connected) item { Text("断开 VPN 后可修改配置。", style = MaterialTheme.typography.bodySmall) }
+                        state.profile?.let { profile ->
+                            item { Text("${profile.proxies.size} 个节点 · ${profile.groups.size} 个策略组 · ${profile.rules.size} 条规则",
+                                style = MaterialTheme.typography.bodyMedium) }
+                        }
                         item { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(enabled = !connected && !state.busy, onClick = { vm.refreshResources() }) { Text("刷新引用资源") }
                             OutlinedButton(enabled = !connected && !state.busy, onClick = { resourceDialog = true }) { Text("绑定本地资源") }
@@ -163,9 +183,8 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                2 -> PolicyPage(state, connected, runtime, vm)
-                3 -> AppsPage(state, connected, vm)
-                4 -> TrafficPage(state.apps)
+                Page.Apps -> AppsPage(state, connected, vm)
+                Page.Traffic -> TrafficPage(state.apps)
             }
         }
     }
@@ -175,13 +194,10 @@ class MainActivity : ComponentActivity() {
     }, confirmButton = { TextButton(enabled = resourceReference.isNotBlank(), onClick = { resourceDialog = false; resourcePicker.launch(arrayOf("*/*")) }) { Text("选择文件") } }, dismissButton = { TextButton(onClick = { resourceDialog = false }) { Text("取消") } })
 }
 
-@Composable private fun InfoCard(title: String, body: String) {
-    ElevatedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, style = MaterialTheme.typography.titleMedium); Text(body)
-    } }
-}
-
-@Composable private fun PolicyPage(state: ScreenState, connected: Boolean, runtime: CoreController.CoreState, vm: BridgeViewModel) {
+@Composable private fun HomePage(
+    state: ScreenState, connected: Boolean, runtime: CoreController.CoreState, vm: BridgeViewModel,
+    onProfiles: () -> Unit, onImport: () -> Unit, onToggleVpn: () -> Unit
+) {
     val status = runtime.status
     val profile = state.profile
     var credential by remember { mutableStateOf<Proxy?>(null) }
@@ -192,8 +208,36 @@ class MainActivity : ComponentActivity() {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val columns = (maxWidth / 164.dp).toInt().coerceIn(1, 6)
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            item { PolicyModeSwitch(state, runtime, vm) }
-            if (profile == null) item { Text("请先导入配置") }
+            item {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(when (status) {
+                        CoreController.Status.STOPPED -> "未连接"
+                        CoreController.Status.STARTING -> "正在连接"
+                        CoreController.Status.RUNNING -> "已连接"
+                        CoreController.Status.STOPPING -> "正在断开"
+                        CoreController.Status.ERROR -> "连接失败"
+                    }, modifier = Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.SemiBold)
+                    if (state.selected != null || connected) {
+                        val enabled = !state.busy && (connected || state.compiled != null) && status != CoreController.Status.STOPPING
+                        if (connected) OutlinedButton(enabled = enabled, onClick = onToggleVpn) { Text("断开连接") }
+                        else Button(enabled = enabled, onClick = onToggleVpn) { Text("连接") }
+                    }
+                }
+                state.selected?.let { saved ->
+                    TextButton(onClick = onProfiles, contentPadding = PaddingValues(horizontal = 0.dp)) {
+                        Text(saved.name, modifier = Modifier.weight(1f, fill = false), maxLines = 1,
+                            overflow = TextOverflow.Ellipsis)
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "配置管理")
+                    }
+                } ?: Button(enabled = !state.busy, onClick = onImport) { Text("导入配置") }
+                if (state.selected == null && state.candidateDiagnostics.isNotEmpty()) {
+                    TextButton(onClick = onProfiles) { Text("查看兼容报告") }
+                }
+                if (runtime.message.isNotEmpty()) Text(runtime.message, color = MaterialTheme.colorScheme.error)
+            }
+            if (profile != null) item { PolicyModeSwitch(state, runtime, vm) }
             if (!profile?.proxies.isNullOrEmpty()) {
                 item {
                     Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -228,6 +272,11 @@ class MainActivity : ComponentActivity() {
                     ) { vm.selectGroup(group.name, it) }
                     else Text("自动选择 · ${group.members.joinToString(" / ")}")
                 } }
+            }
+            if (connected) item {
+                TextButton(enabled = status == CoreController.Status.RUNNING, onClick = { vm.closeConnections() }) {
+                    Text("断开现有连接，重新匹配策略")
+                }
             }
         }
     }

@@ -1,6 +1,5 @@
 package dev.surgebridge.app
 
-import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -12,8 +11,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -71,33 +70,38 @@ internal fun TrafficPage(apps: List<InstalledApp>) {
             Text("流量", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
             TextButton(onClick = { logsOpen = true }) { Text("运行日志") }
         }
-        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-            listOf("最近连接", "活跃连接").forEachIndexed { i, title ->
-                SegmentedButton(selected = activeOnly == (i == 1), onClick = { activeOnly = i == 1 },
-                    shape = SegmentedButtonDefaults.itemShape(i, 2)) { Text(title) }
-            }
-        }
-        OutlinedTextField(value = query, onValueChange = { query = it }, singleLine = true,
-            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-            placeholder = { Text("搜索应用、主机或规则") },
-            trailingIcon = if (query.isBlank()) null else { { TextButton(onClick = { query = "" }) { Text("清除") } } })
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            FilterChip(selected = !byHost, onClick = { byHost = false; scope = null }, label = { Text("按应用") })
-            FilterChip(selected = byHost, onClick = { byHost = true; scope = null }, label = { Text("按主机") })
-            TextButton(onClick = { picking = true }, modifier = Modifier.weight(1f)) {
-                Text((scope?.let { if (byHost) it else labels[it] ?: it } ?: if (byHost) "所有主机" else "所有应用") + " ▾",
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        if (visible.isEmpty()) {
-            val hint = when {
-                scope != null || query.isNotBlank() -> "没有符合筛选条件的连接"
-                activeOnly -> "当前没有活跃连接"
-                else -> "连接 VPN 后，打开任一应用即可查看分流记录"
-            }
-            Text(hint, Modifier.padding(vertical = 24.dp), style = MaterialTheme.typography.bodyMedium)
-        }
         LazyColumn(Modifier.fillMaxSize()) {
+            item { TrafficSummary() }
+            item {
+                Column {
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        listOf("最近连接", "活跃连接").forEachIndexed { i, title ->
+                            SegmentedButton(selected = activeOnly == (i == 1), onClick = { activeOnly = i == 1 },
+                                shape = SegmentedButtonDefaults.itemShape(i, 2)) { Text(title) }
+                        }
+                    }
+                    OutlinedTextField(value = query, onValueChange = { query = it }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        placeholder = { Text("搜索应用、主机或规则") },
+                        trailingIcon = if (query.isBlank()) null else { { TextButton(onClick = { query = "" }) { Text("清除") } } })
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        FilterChip(selected = !byHost, onClick = { byHost = false; scope = null }, label = { Text("按应用") })
+                        FilterChip(selected = byHost, onClick = { byHost = true; scope = null }, label = { Text("按主机") })
+                        TextButton(onClick = { picking = true }, modifier = Modifier.weight(1f)) {
+                            Text((scope?.let { if (byHost) it else labels[it] ?: it } ?: if (byHost) "所有主机" else "所有应用") + " ▾",
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    if (visible.isEmpty()) {
+                        val hint = when {
+                            scope != null || query.isNotBlank() -> "没有符合筛选条件的连接"
+                            activeOnly -> "当前没有活跃连接"
+                            else -> "连接 VPN 后，打开任一应用即可查看分流记录"
+                        }
+                        Text(hint, Modifier.padding(vertical = 24.dp), style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
             items(visible, key = { it.id }) { record ->
                 val host = record.host.ifBlank { record.destination.ifBlank { "未知目的地" } }
                 Column(Modifier.fillMaxWidth().clickable { detail = record }.padding(vertical = 10.dp)) {
@@ -138,6 +142,37 @@ internal fun TrafficPage(apps: List<InstalledApp>) {
     }
 }
 
+@Composable
+private fun TrafficSummary() {
+    val stats by CoreController.trafficStats.collectAsStateWithLifecycle()
+    Surface(modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp), shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(Modifier.fillMaxWidth()) {
+                Spacer(Modifier.weight(1.5f))
+                Text("下载", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
+                    textAlign = TextAlign.End, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("上传", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
+                    textAlign = TextAlign.End, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            UsageRow(if (stats.hasSession && !stats.running) "上次连接" else "本次连接",
+                stats.sessionDownload.takeIf { stats.hasSession }, stats.sessionUpload.takeIf { stats.hasSession })
+            UsageRow(if (stats.partialBoot) "自启用统计以来" else "本次开机以来", stats.bootDownload, stats.bootUpload)
+        }
+    }
+}
+
+@Composable
+private fun UsageRow(label: String, download: Long?, upload: Long?) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1.5f), style = MaterialTheme.typography.bodyMedium)
+        for (bytes in listOf(download, upload)) {
+            Text(bytes?.let(::formatTrafficBytes) ?: "—", Modifier.weight(1f), textAlign = TextAlign.End,
+                style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
 private fun ConnectionRecord.keys(byHost: Boolean): List<String> =
     if (byHost) listOf(host.ifBlank { destination.ifBlank { "未知目的地" } })
     else packages.ifEmpty { listOf(uid?.let { "UID $it" } ?: "未知应用") }
@@ -162,7 +197,6 @@ private fun ConnectionStatus(record: ConnectionRecord) {
 
 @Composable
 private fun TrafficDetail(r: ConnectionRecord, labels: Map<String, String>) {
-    val context = LocalContext.current
     var now by remember(r.id) { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(r.id, r.closed) {
         while (!r.closed) { now = System.currentTimeMillis(); delay(1000) }
@@ -177,7 +211,7 @@ private fun TrafficDetail(r: ConnectionRecord, labels: Map<String, String>) {
         "规则来源" to r.ruleLocation?.let { it.source + if (it.line > 0) " · 第 ${it.line} 行" else "" }.orEmpty(),
         "策略" to r.policy, "路由" to r.routePath.joinToString(" → "), "实际出口" to r.exitLabel(),
         "开始时间" to clockTime(r.createdAt), "时长" to String.format(Locale.ROOT, "%.1f s", duration / 1000.0),
-        "上传 / 下载" to (Formatter.formatShortFileSize(context, r.upload) + " / " + Formatter.formatShortFileSize(context, r.download))
+        "上传 / 下载" to (formatTrafficBytes(r.upload) + " / " + formatTrafficBytes(r.download))
     )
     LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp)) {
         item { Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {

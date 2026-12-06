@@ -54,6 +54,18 @@ import (
     "github.com/sagernet/sing-box/common/urltest"
 )
 
+// Hold the same traffic manager used by the status stream across shutdown so the
+// final checkpoint includes bytes transferred since its last one-second sample.
+func (s *CommandServer) BridgeCloseWithTrafficTotals() (*StatusMessage, error) {
+    instance := s.StartedService.Instance()
+    err := s.CloseService()
+    if err != nil || instance == nil || instance.TrafficManager() == nil {
+        return nil, err
+    }
+    up, down := instance.TrafficManager().Total()
+    return &StatusMessage{TrafficAvailable: true, UplinkTotal: up, DownlinkTotal: down}, nil
+}
+
 // BridgeProber scopes outstanding tests to a physical network and service lifetime.
 type BridgeProber struct {
     server *CommandServer

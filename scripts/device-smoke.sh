@@ -143,3 +143,26 @@ assert f'health-{run}.bridge.test' in sslog, 'Health checks did not traverse the
 assert 'inbound/shadowsocks[ss-smoke]' in sslog and f'allow-{run}.bridge.test' in sslog, 'No real Shadowsocks server traffic observed'
 print(f'PASS: import, real VPN, DNS/domain rules, Shadowsocks, distinct App UIDs, App priority, and stop recovery. Evidence: {output}')
 PY
+
+# Optional durability check. The device gate above restricts this reboot to the named emulator.
+if [[ "${VERIFY_REBOOT:-0}" == '1' ]]; then
+    check_saved_totals() {
+        local rebooted="$1"
+        local record="$RESULTS/traffic-persistence-$rebooted.txt"
+        "$ADB" -s "$SERIAL" shell am instrument -w -r \
+            -e class dev.surgebridge.app.TrafficPersistenceTest -e rebooted "$rebooted" \
+            dev.surgebridge.app.test/androidx.test.runner.AndroidJUnitRunner >"$record"
+        grep -F 'OK (1 test)' "$record" >/dev/null
+    }
+    "$ADB" -s "$SERIAL" shell am force-stop dev.surgebridge.app
+    check_saved_totals false
+    "$ADB" -s "$SERIAL" reboot
+    "$ADB" -s "$SERIAL" wait-for-device
+    for _ in {1..120}; do
+        [[ "$("$ADB" -s "$SERIAL" shell getprop sys.boot_completed | tr -d '\r')" == '1' ]] && break
+        sleep 1
+    done
+    "$ADB" -s "$SERIAL" shell wm dismiss-keyguard
+    check_saved_totals true
+    echo "PASS: saved session survives process restart and reboot totals reset."
+fi

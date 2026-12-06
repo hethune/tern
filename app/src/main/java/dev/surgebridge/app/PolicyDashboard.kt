@@ -57,7 +57,7 @@ internal fun PolicyModeSwitch(state: ScreenState, runtime: CoreController.CoreSt
     val enabled = state.compiled != null && !state.busy && runtime.status !in listOf(CoreController.Status.STARTING, CoreController.Status.STOPPING)
     var picking by rememberSaveable(state.selected?.id) { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("路由策略", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+        Text("路由策略", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
             listOf(RoutingMode.DIRECT, RoutingMode.GLOBAL, RoutingMode.RULE_BASED).forEachIndexed { index, option ->
                 SegmentedButton(selected = mode == option, shape = SegmentedButtonDefaults.itemShape(index, 3),

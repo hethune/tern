@@ -40,6 +40,25 @@ class Origin(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass  # The timeout probe has already cancelled its request.
 
+    def do_POST(self):
+        # Fixed transfer sizes make per-direction counter assertions reproducible.
+        sizes = {'/traffic/download': (16 * 1024, 96 * 1024),
+                 '/traffic/upload': (96 * 1024, 16 * 1024),
+                 '/traffic/small': (32, 64)}
+        sizes_for_path = sizes.get(self.path)
+        if sizes_for_path is None or self.headers.get('Content-Length') != str(sizes_for_path[0]):
+            self.send_error(400)
+            return
+        upload, download = sizes_for_path
+        if self.rfile.read(upload) != b'u' * upload:
+            self.send_error(400)
+            return
+        self.send_response(200)
+        self.send_header('Content-Length', str(download))
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.wfile.write(b'd' * download)
+
     def do_GET(self):
         if not self.path.startswith('/probe/'):
             self.send_error(404)

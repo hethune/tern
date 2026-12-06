@@ -61,6 +61,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     init {
         ResourceUpdateWorker.schedule(app)
         work {
+            CoreController.initializeTrafficAccounting(app)
             val all = store.list()
             val pm = app.packageManager
             val installed = pm.getInstalledApplications(0).filter { it.packageName != app.packageName }.map {

@@ -45,6 +45,7 @@ internal class ReflectiveLibboxBackend(
             require(clazz("CommandServer").methods.any { it.name.equals("newBridgeProber", true) }) { "Native engine lacks the Surge Bridge probe extension; rebuild libbox.aar." }
             require(clazz("CommandServer").methods.any { it.name.equals("bridgeRoutingMode", true) }) { "Native engine lacks routing mode readback; rebuild libbox.aar." }
             require(clazz("Connection").methods.any { it.name == "getRuleOrdinal" }) { "Native engine lacks rule attribution; rebuild libbox.aar." }
+            require(clazz("CommandServer").methods.any { it.name.equals("bridgeCloseWithTrafficTotals", true) }) { "Native engine lacks final traffic accounting; rebuild libbox.aar." }
             val root = File(context.noBackupFilesDir, "core").apply { mkdirs() }
             val temp = File(context.cacheDir, "core").apply { mkdirs() }
             val options = construct("SetupOptions")
@@ -165,16 +166,35 @@ internal class ReflectiveLibboxBackend(
         prober = invoke(server ?: return, "newBridgeProber")
         invoke(previous, "cancel")
     }
+    fun beginAccounting() {
+        CoreController.initializeTrafficAccounting(service)
+        CoreController.accounting.begin(requireNotNull(trafficSession))
+    }
+
+    private fun recordStatus(session: Long, message: Any) {
+        if (get(message, "TrafficAvailable") != true) {
+            CoreController.accounting.unavailable(session)
+            return
+        }
+        CoreController.accounting.sample(session, (get(message, "UplinkTotal") as Number).toLong(),
+            (get(message, "DownlinkTotal") as Number).toLong())
+    }
+
     private fun attachLogs(session: Long) {
         val options = construct("CommandClientOptions")
         invoke(options, "addCommand", 0) // CommandLog in pinned libbox.
+        invoke(options, "addCommand", 1) // CommandStatus, aggregate traffic for the engine lifetime.
         invoke(options, "addCommand", 4) // CommandConnections in pinned libbox.
         set(options, "StatusInterval", 1_000_000_000L)
         val handler = proxy("CommandClientHandler") { name, args ->
             when (name) {
+                "writestatus" -> args[0]?.let { recordStatus(session, it) }
                 "writelogs" -> iterate(args[0]).forEach { CoreController.log(get(it, "Message") as String) }
                 "writeconnectionevents" -> connectionEvents(session, args[0]!!)
-                "disconnected" -> CoreController.log("Native log stream disconnected")
+                "disconnected" -> {
+                    CoreController.accounting.unavailable(session)
+                    CoreController.log("Native status and log stream disconnected")
+                }
             }
             null
         }
@@ -217,13 +237,22 @@ internal class ReflectiveLibboxBackend(
 
     @Synchronized fun close() {
         runCatching { logClient?.let { invoke(it, "disconnect") } }; logClient = null
-        trafficSession?.let { CoreController.trafficHistory.end(it) }; trafficSession = null
+        val session = trafficSession
+        trafficSession = null
+        session?.let { CoreController.trafficHistory.end(it) }
         runCatching { client?.let { invoke(it, "disconnect") } }; client = null
         val previous = prober
         prober = null
         runCatching { previous?.let { invoke(it, "cancel") } }
         // Await in-flight JNI calls after cancelling their contexts before releasing the outbounds.
-        probeLifetime.write { runCatching { server?.let { invoke(it, "closeService") } } }
+        probeLifetime.write {
+            val finalTotals = runCatching { server?.let { invoke(it, "bridgeCloseWithTrafficTotals") } }
+                .onFailure { CoreController.log("Could not read final traffic counters; retaining latest sample.") }.getOrNull()
+            if (session != null) {
+                finalTotals?.let { recordStatus(session, it) }
+                CoreController.accounting.end(session)
+            }
+        }
         runCatching { server?.let { invoke(it, "close") } }; server = null
         stopMonitor()
     }

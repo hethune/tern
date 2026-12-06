@@ -52,6 +52,11 @@ object CoreController {
     private val terminalColors = Regex("\u001B\\[[0-9;]*m")
     private val mutableState = MutableStateFlow(CoreState())
     private val mutableLogs = MutableStateFlow<List<RuntimeLog>>(emptyList())
+    internal val accounting = TrafficAccounting(android.os.SystemClock::elapsedRealtime)
+    val trafficStats: StateFlow<TrafficStats> = accounting.stats
+    internal fun initializeTrafficAccounting(context: Context) {
+        accounting.initialize { AndroidTrafficStore(context.applicationContext) }
+    }
     internal val trafficHistory = TrafficHistory()
     val state: StateFlow<CoreState> = mutableState.asStateFlow()
     val logs: StateFlow<List<RuntimeLog>> = mutableLogs.asStateFlow()

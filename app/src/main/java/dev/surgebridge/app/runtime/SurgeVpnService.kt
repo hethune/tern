@@ -8,11 +8,16 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
+import dev.surgebridge.app.MainActivity
+import dev.surgebridge.app.displayName
+import dev.surgebridge.app.formatTrafficBytes
 import dev.surgebridge.core.GroupProbeController
 import dev.surgebridge.core.RoutingMode
 import dev.surgebridge.core.globalProxyTargets
 import dev.surgebridge.core.globalSelectorTag
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -38,11 +43,12 @@ class SurgeVpnService : VpnService() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "Proxy connection", NotificationManager.IMPORTANCE_LOW))
         CoreController.activeService = this
+        observeNotification()
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { requestStop(); return START_NOT_STICKY }
         try {
-            startForeground(NOTIFICATION_ID, notification("Starting"))
+            startForeground(NOTIFICATION_ID, notification("正在连接…"))
         } catch (error: Exception) {
             CoreController.publish(CoreController.Status.ERROR, message = "Android denied foreground VPN startup: ${error.javaClass.simpleName}")
             stopSelf()
@@ -76,10 +82,10 @@ class SurgeVpnService : VpnService() {
             next.start(request.config)
             check(next.confirmedMode() == request.mode) { "Unexpected initial routing mode" }
             check(!destroyed) { "Service stopped during activation" }
+            next.beginAccounting()
             current = request
             CoreController.activeProfileId = request.profileId
             CoreController.publish(CoreController.Status.RUNNING, request.name, mode = request.mode, globalTarget = request.globalTarget)
-            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(request.name))
             startProbes(request)
         } catch (error: Exception) {
             if (!replacing && previous != null && !destroyed) {
@@ -100,6 +106,7 @@ class SurgeVpnService : VpnService() {
                         restored.select(requireNotNull(previous.profile).globalSelectorTag(), requireNotNull(previousRouting.globalTarget))
                     }
                     restored.setRoutingMode(previousRouting.mode)
+                    restored.beginAccounting()
                     CoreController.publish(CoreController.Status.RUNNING, previous.name, "Configuration activation failed; previous configuration restored.",
                         previousRouting.mode, previousRouting.globalTarget)
                     startProbes(previous)
@@ -232,11 +239,41 @@ class SurgeVpnService : VpnService() {
         }
         super.onDestroy()
     }
-    private fun notification(text: String): Notification {
+    private data class NotificationText(val speeds: String, val expanded: String)
+
+    private fun observeNotification() {
+        val manager = getSystemService(NotificationManager::class.java)
+        scope.launch {
+            combine(CoreController.state, CoreController.trafficStats) { state, traffic ->
+                if (state.status != CoreController.Status.RUNNING) return@combine null
+                fun rate(value: Long?) = value?.takeIf { traffic.running }?.let { formatTrafficBytes(it) + "/s" } ?: "—"
+                val speeds = "↓ ${rate(traffic.downloadBytesPerSecond)}    ↑ ${rate(traffic.uploadBytesPerSecond)}"
+                val download = if (traffic.running) formatTrafficBytes(traffic.sessionDownload) else "—"
+                val upload = if (traffic.running) formatTrafficBytes(traffic.sessionUpload) else "—"
+                val expanded = "$speeds\n${state.profileName} · ${state.mode.displayName}\n本次连接    ↓ $download    ↑ $upload"
+                NotificationText(speeds, expanded)
+            }.distinctUntilChanged().collect { content ->
+                if (content != null) mutation.withLock {
+                    // Serialize with shutdown so a late sample cannot recreate a removed notification.
+                    if (!destroyed && current != null && CoreController.state.value.status == CoreController.Status.RUNNING) {
+                        manager.notify(NOTIFICATION_ID, notification(content.speeds, content.expanded))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun notification(text: String, expanded: String? = null): Notification {
         val stop = PendingIntent.getService(this, 0, Intent(this, javaClass).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val launch = packageManager.getLaunchIntentForPackage(packageName)?.let { PendingIntent.getActivity(this, 1, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT) }
-        return NotificationCompat.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("Surge Bridge").setContentText(text).setOngoing(true)
-            .setContentIntent(launch).addAction(0, "Disconnect", stop).build()
+        val home = Intent(this, MainActivity::class.java).setAction(MainActivity.ACTION_SHOW_HOME)
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val launch = PendingIntent.getActivity(this, 1, home, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        return NotificationCompat.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("Surge Bridge").setContentText(text)
+            .apply { if (expanded != null) setStyle(NotificationCompat.BigTextStyle().bigText(expanded)) }
+            .setOnlyAlertOnce(true).setSilent(true).setShowWhen(false).setOngoing(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setContentIntent(launch).addAction(0, "断开", stop).build()
     }
 }

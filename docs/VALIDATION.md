@@ -4,9 +4,9 @@
 
 ## 构建与打包
 
-交付文件为 `app/build/outputs/apk/debug/app-debug.apk`，SHA-256 为 `8279017480b50b95717665b3670ceee8dff008edd2a5f95539be58b163071e8e`。
+交付文件为 `app/build/outputs/apk/debug/app-debug.apk`，SHA-256 为 `96de74d4ab4ba3d23cae20d2649e5963ddc5298d4a85d0dfd4619a1b41b80a17`。
 
-- 通过固定版本 Gradle 运行 57 项核心 JVM 测试和 5 项 Android 模块单元测试，全部通过。Android 主 APK、仪器测试 APK 和两个不同应用 ID 的网络探针均已构建。
+- 通过固定版本 Gradle 运行 57 项核心 JVM 测试和 9 项 Android 模块单元测试，全部通过。Android 主 APK、仪器测试 APK 和两个不同应用 ID 的网络探针均已构建。
 - Android Lint 完成，0 个错误。当前的 10 个提示为固定依赖有新版本可用。
 - 调试 APK 通过 apksigner v2 签名及 16 KB ZIP 对齐检查。核验了 arm64-v8a 与 x86_64 的 libbox ELF 架构、16 KB 段对齐和 Java 桥接签名。
 - 从 APK 内逐个读取 238 份 GeoIP 规则集，SHA-256 均与锁文件相符。APK 未包含用户的示例配置。
@@ -55,7 +55,13 @@ Android 15（API 35）arm64-v8a 模拟器上的仪器测试通过。客户端从
 
 分别切换直连、全局代理与规则分流时，通过源站回执、实际出口与原生连接记录交叉核对。测试在切换时保持一个 TCP 和一个 UDP 流，确认两个旧流都关闭，恢复规则模式后原有 App 阻断再次生效。[设备断言](../.build/device-smoke/2abe50c512874287/result.json) · [策略面板](../.build/device-smoke/2abe50c512874287/policy.png) · [流量面板](../.build/device-smoke/2abe50c512874287/traffic.png)
 
-同日将上述 APK 覆盖安装到 Pixel 9 Pro，手机上安装包的 SHA-256 与构建产物一致。在原配置的规则分流模式下，真机通过了三个应用的流量详情检查。Chrome 的新搜索返回 7 个指向 Android 开发者官网的链接。X 打开了公开账号页面，API 与媒体流量各走原配置指定的出口。YouTube API 与视频 CDN 收到数据，但独立打开较长的公开视频后仍出现加载等待，未确认播放。手机上 16 张节点卡片本轮显示 13 个可达、2 个超时、1 个失败。测试后恢复了原配置的 VPN 连接。
+同日将策略面板版本覆盖安装到 Pixel 9 Pro，手机上安装包的 SHA-256 与构建产物一致。在原配置的规则分流模式下，真机通过了三个应用的流量详情检查。Chrome 的新搜索返回 7 个指向 Android 开发者官网的链接。X 打开了公开账号页面，API 与媒体流量各走原配置指定的出口。YouTube API 与视频 CDN 收到数据，但独立打开较长的公开视频后仍出现加载等待，未确认播放。手机上 16 张节点卡片本轮显示 13 个可达、2 个超时、1 个失败。测试后恢复了原配置的 VPN 连接。
+
+## 首页、通知与用量验收（2026-12-06）
+
+API 35 模拟器通过直连与 Shadowsocks 分别传输已知大小的数据，核对双向用量、活跃与空闲速率及断开时移除通知。另建立 520 条短连接，确认最近记录淘汰后累计用量仍然正确。更换配置重新连接后，会话重新计数，开机用量连续。强制停止再打开应用保留累计值，实际重启模拟器后开机用量归零。[验收记录](../.build/device-smoke/bceee1ffbb8c4bb4/result.json) · [重启验证](../.build/device-smoke/bceee1ffbb8c4bb4/traffic-persistence-true.txt)
+
+Pixel 9 Pro 安装包的 SHA-256 与当前构建一致。使用手机上已有的配置，验证了从首页进入配置管理、节点健康检查、通知栏速率与展开内容、点按通知回到首页，以及按主机筛选时仍能看到两组用量。Chrome 发起新请求时，通知显示了非零速率，引擎记录了 Chrome 的连接。测试结束后恢复了规则分流、VPN 连接及原先的充电亮屏设置。
 
 ## 覆盖范围
 

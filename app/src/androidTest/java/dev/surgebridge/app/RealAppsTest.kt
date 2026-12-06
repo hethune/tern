@@ -136,7 +136,7 @@ class RealAppsTest {
                         requireNotNull(device.wait(androidx.test.uiautomator.Until.findObject(By.text("连接详情")), 5000))
                         device.pressBack()
                         device.findObject(By.text("清除"))?.click()
-                        device.findObject(By.text("策略"))?.click()
+                        device.findObject(By.text("首页"))?.click()
                     }
                     val errs=CoreController.logs.value.filter{it.time>=since}.map{it.message.lowercase(Locale.ROOT)}
                     for(h in listOf("timeout","network unreachable","network is unreachable","connection refused","not supported","no route","tls handshake","dns: exchange failed")) {
