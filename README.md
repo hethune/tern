@@ -1,0 +1,87 @@
+# Surge Bridge
+
+Android 10+ 原生代理客户端：导入 Surge 配置，按域名、IP 和 Android App 分流。
+配置内容驱动界面与路由；没有预置用户节点、域名或策略名称。
+
+## 当前状态
+
+已生成 [Android 调试 APK](app/build/outputs/apk/debug/app-debug.apk)，支持 arm64-v8a 和 x86_64。Android 15 arm64 模拟器已实测从系统文件选择器导入配置、授权 VPN、按域名和 App 分流、运行中切换到 Shadowsocks，以及断开后恢复联网。
+本机回环服务验证了 Shadowsocks、VMess、Trojan、HTTP(S) 和 SOCKS5 数据传输。
+可在[验证记录](docs/VALIDATION.md)查看各层的实测结果、设备环境和未覆盖项，在[兼容清单](docs/COMPATIBILITY.md)查看导入限制。
+
+## 工程
+
+- `core/`：纯 Kotlin/JVM。解析、能力校验、依赖展开、路由编译、策略组选择。
+- `app/`：Kotlin/Compose。配置与 App 管理、Android VPN、内核控制和日志。
+- `scripts/`：工具链检查、内核构建、GeoIP 数据打包和离线 JVM 验证。
+- `fixtures/`：只含虚构节点的独立配置样本。
+
+依赖：sing-box/libbox **1.14.4**、SagerNet gomobile **0.1.12**、Kotlin **2.0.21**、
+AGP **8.7.3**、Gradle **8.9**、Compose BOM **2024.12.01**、Gson **2.11.0**。
+配置模型使用普通 Kotlin 类型，JSON 编译使用 Gson，不依赖生成的序列化代码。
+
+## 构建
+
+需要 JDK 17、Go 1.25.5+、Android SDK 35、Build Tools 35.0.0、NDK 28.0.13004108，
+并能访问 Maven、Google Maven、GitHub 和 Go 模块仓库。
+`ANDROID_HOME` 和 `ANDROID_NDK_HOME` 指向各自安装路径。
+
+完整构建可运行 `./scripts/build-apk.sh`。脚本识别 Homebrew 安装的工具链，
+完成下列步骤后检查 APK 签名、两种 ABI 的内核库和 GeoIP 清单，并输出 SHA-256。
+
+```sh
+./scripts/doctor.sh
+./gradlew -PcoreOnly :core:test
+./scripts/build-libbox.sh
+python3 scripts/prepare-geoip.py
+./gradlew :app:assembleDebug :app:lintDebug
+```
+
+`gradlew` 是本项目的轻量启动脚本：首次下载固定 Gradle 分发包并验证官方 SHA-256，
+保存在项目 `.tools/` 中。也可自行安装 Gradle 8.9 后直接执行对应任务。
+
+内核脚本下载固定版本的源码归档、校验 SHA-256，添加按指定出口测速的桥接方法，让直连域名使用配置中的 DNS 规则，并关闭上游明文配置快照。
+生成 `app/libs/libbox.aar` 和构建信息；Android 构建会检查 AAR 是否存在，缺少时失败。
+运行时再次检查内核版本及桥接接口，不使用空实现冒充 VPN。
+
+GeoIP 数据固定在 `geoip.lock.json` 中，包含上游提交和 238 个国家规则集的 SHA-256。构建脚本按锁文件校验本地资源。
+未打包 GeoIP 的构建不能启用包含 GEOIP 规则的配置，其他配置不依赖该数据。
+
+APK 输出：`app/build/outputs/apk/debug/app-debug.apk`，包含 arm64 与 x86_64。
+这是开发签名版本。Release 签名密钥由使用者单独提供，不放入仓库。
+
+## 使用流程
+
+1. 从 Android 文件选择器导入 `.conf`，查看兼容报告。
+2. 配置引用本地规则/节点文件时，使用“绑定本地资源”选择文件；HTTPS 引用会下载并缓存。
+3. 在“策略”页补全必要凭据、选择手动策略组。
+4. 在“App”页设置单独出口，或将 Mac 进程规则手动绑定到 Android 应用。
+5. 点击连接，完成 Android VPN 授权；查看运行状态与日志。
+
+路由顺序为 **App 显式设置 → 配置规则顺序 → FINAL**。App 直连或代理设置也覆盖
+配置内的域名阻断；共享 UID 的应用一起设置。规则不重新排序或按域名去重。
+
+重新导入保留运行时覆盖；引用失效会要求修复。修改配置/App 规则前需要断开 VPN，
+手动策略组可在运行时切换，新连接采用新选择；可主动断开旧连接。
+远程资源后台按系统允许的周期检查，成功更新的快照在下次连接时加载，运行中的 VPN
+保持当前快照。更新失败保留旧缓存。
+
+## 配置检查 CLI
+
+```sh
+./gradlew -PcoreOnly :core:run --args='fixtures/basic.conf'
+```
+
+CLI 仅打印统计和诊断代码，不输出节点凭据或配置正文。
+用户名、服务器和规则名称不决定代码路径；用户的原始 `surge.conf` 已被 `.gitignore` 排除。
+
+## 安全存储与限制
+
+- 导入配置及缓存使用 Android Keystore AES-GCM 加密，原子写入私有且不备份的目录。
+- 导入时移除不需要的 MITM CA 私钥材料，保留行号占位；不安装证书、不解密 HTTPS。
+- 配置只在进程内交给服务，不放入 Intent 或明文配置文件；日志有限长并对常见凭据字段脱敏。
+- 内核缓存包含域名/Fake-IP 运行数据，位于应用不备份目录。
+- 当前不支持常驻 VPN 自动启动。进程被终止后不会自行以空配置重启；需要重新连接。
+- 普通 VPN 停止后由 Android 恢复系统网络，不宣称系统级断网保护。
+
+上游项目及许可证见 [THIRD_PARTY.md](THIRD_PARTY.md)。

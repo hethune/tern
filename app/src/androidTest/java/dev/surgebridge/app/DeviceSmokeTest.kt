@@ -1,0 +1,179 @@
+package dev.surgebridge.app
+
+import android.net.VpnService
+import android.os.SystemClock
+import androidx.lifecycle.ViewModelProvider
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.StaleObjectException
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.Until
+import dev.surgebridge.app.runtime.CoreController
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+
+/** Real VPN/network integration. Run only via scripts/device-smoke.sh on a disposable emulator. */
+@RunWith(AndroidJUnit4::class)
+class DeviceSmokeTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val device = UiDevice.getInstance(instrumentation)
+    private val app get() = instrumentation.targetContext
+    private val alpha = "dev.surgebridge.probe.alpha"
+    private val beta = "dev.surgebridge.probe.beta"
+
+    @Test fun importedProfileRoutesDomainsShadowsocksAndDistinctAppUids() {
+        check(device.executeShellCommand("getprop ro.kernel.qemu").trim() == "1") { "Refusing to run networking smoke test on a physical device" }
+        val arguments = InstrumentationRegistry.getArguments()
+        val runId = arguments.getString("runId") ?: error("Run through scripts/device-smoke.sh")
+        require(runId.matches(Regex("[a-z0-9-]{1,60}")))
+        val httpPort = arguments.getString("httpPort")!!.toInt().also { require(it in 1024..65535) }
+        val ssPort = arguments.getString("ssPort")!!.toInt().also { require(it in 1024..65535) }
+        val ssPassword = arguments.getString("ssPassword")!!.also { require(it.matches(Regex("[A-Za-z0-9_-]{16,100}"))) }
+        val allow = "allow-$runId.bridge.test"
+        val block = "block-$runId.bridge.test"
+        val checks = JSONArray()
+        val report = JSONObject().put("runId", runId).put("passed", false).put("checks", checks)
+        var importedId: String? = null
+        val sourceName = "smoke-$runId.conf"
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var model: BridgeViewModel
+                scenario.onActivity { model = ViewModelProvider(it)[BridgeViewModel::class.java] }
+                waitUntil("installed probe apps") { !model.screen.value.busy && model.screen.value.apps.any { it.packageName == alpha } && model.screen.value.apps.any { it.packageName == beta } }
+                val alphaUid = model.screen.value.apps.first { it.packageName == alpha }.uid
+                val betaUid = model.screen.value.apps.first { it.packageName == beta }.uid
+                assertNotEquals("Probe applications must have different Linux UIDs", alphaUid, betaUid)
+                requireNotNull(device.wait(Until.findObject(By.text("配置")), 10000)) { "Configuration tab is absent" }.click()
+                val importButton = device.wait(Until.findObject(By.text("导入配置")), 10000)
+                    ?: error("Normal configuration import button is absent")
+                importButton.click()
+                var document = device.wait(Until.findObject(By.text(sourceName)), 5000)
+                if (document == null) {
+                    val roots = device.findObject(By.desc("Show roots")) ?: device.findObject(By.desc("显示根目录"))
+                        ?: device.findObject(By.desc("Navigate up"))
+                    roots?.click()
+                    device.waitForIdle()
+                    waitUntil("Downloads navigation") {
+                        try {
+                            (device.findObject(By.text("Downloads")) ?: device.findObject(By.text("下载")))?.let { it.click(); true } ?: false
+                        } catch (_: StaleObjectException) { false }
+                    }
+                    device.waitForIdle()
+                    document = device.wait(Until.findObject(By.text(sourceName)), 10000)
+                }
+                requireNotNull(document) { "Synthetic fixture is absent from document picker: $sourceName" }.click()
+                waitUntil("normal document import") { model.screen.value.selected?.name == sourceName && !model.screen.value.busy }
+                val state = model.screen.value
+                assertNotNull("Configuration did not compile: ${state.diagnostics}", state.compiled)
+                assertTrue("Synthetic profile did not import", state.selected?.name == sourceName)
+                importedId = state.selected!!.id
+                checks.put(JSONObject().put("check", "normal_import").put("passed", true))
+                val needsConsent = VpnService.prepare(app) != null
+                requireNotNull(device.wait(Until.findObject(By.text("连接")), 10000)) { "Connection tab is absent" }.click()
+                device.waitForIdle()
+                val connectButton = device.findObjects(By.text("连接")).minByOrNull { it.visibleBounds.top }
+                    ?: error("Connection button is absent")
+                connectButton.click()
+                if (needsConsent) {
+                    assertTrue("Android VPN permission dialog did not appear", device.wait(Until.hasObject(By.pkg("com.android.vpndialogs")), 10000))
+                    val approve = device.wait(Until.findObject(By.res("android:id/button1")), 5000)
+                    assertNotNull("Cannot locate Android VPN consent button", approve)
+                    approve!!.click()
+                    waitUntil("VPN permission") { VpnService.prepare(app) == null }
+                }
+                awaitConnected()
+                checks.put(JSONObject().put("check", "native_vpn_start").put("passed", true))
+
+                probe(runId, "baseline-alpha", alpha, "http://$allow:$httpPort/probe/$runId", true, checks)
+                probe(runId, "baseline-beta", beta, "http://$allow:$httpPort/probe/$runId", true, checks)
+                probe(runId, "domain-reject", alpha, "http://$block:$httpPort/probe/$runId", false, checks)
+
+                runBlocking { model.selectGroup("Selected route", "Controlled SS").join() }
+                assertEquals("Controlled SS", model.screen.value.selected!!.overrides.selections["Selected route"])
+                probe(runId, "ss-route", beta, "http://$allow:$httpPort/probe/$runId", true, checks)
+                waitUntil("Shadowsocks connection attribution") {
+                    CoreController.connections.value.any { beta in it.packages && (it.outbound == "Controlled SS" || "Controlled SS" in it.chain) }
+                }
+                checks.put(JSONObject().put("check", "ss_connection_attribution").put("passed", true))
+
+                model.disconnect()
+                awaitStopped()
+                runBlocking {
+                    model.setAppPolicy(alpha, "Controlled SS").join()
+                    model.setAppPolicy(beta, "REJECT").join()
+                }
+                foregroundApp()
+                runBlocking {
+                    model.connect().join()
+                }
+                awaitConnected()
+                probe(runId, "app-alpha", alpha, "http://$allow:$httpPort/probe/$runId", true, checks)
+                probe(runId, "app-beta", beta, "http://$allow:$httpPort/probe/$runId", false, checks)
+                probe(runId, "app-over-domain", alpha, "http://$block:$httpPort/probe/$runId", true, checks)
+                checks.put(JSONObject().put("check", "distinct_app_policies").put("alphaUid", alphaUid).put("betaUid", betaUid).put("passed", true))
+
+                model.disconnect()
+                awaitStopped()
+                probe(runId, "after-stop", beta, "http://10.0.2.2:$httpPort/probe/$runId", true, checks)
+                report.put("passed", true)
+            }
+        } catch (error: Throwable) {
+            report.put("failure", error.toString())
+            runCatching { device.takeScreenshot(File(app.filesDir, "device-smoke-failure.png")) }
+            runCatching { device.dumpWindowHierarchy(File(app.filesDir, "device-smoke-failure.xml")) }
+            throw error
+        } finally {
+            CoreController.stop(app)
+            runCatching { awaitStopped() }
+            report.put("runtimeState", CoreController.state.value.toString())
+            report.put("runtimeLogs", JSONArray(CoreController.logs.value.map { it.message }))
+            File(app.filesDir, "device-smoke-result.json").writeText(report.toString(2))
+            importedId?.let { File(app.noBackupFilesDir, "profiles/$it.enc").delete() }
+        }
+    }
+
+    private fun probe(runId: String, suffix: String, packageName: String, url: String, expected: Boolean, checks: JSONArray) {
+        val id = "$runId-$suffix"
+        val command = "am start -W -n $packageName/dev.surgebridge.probe.ProbeActivity --es requestId $id --es url $url"
+        val launched = device.executeShellCommand(command)
+        check(!launched.contains("Error:")) { "Cannot launch probe: $launched" }
+        var result: JSONObject? = null
+        waitUntil("probe $suffix", 20000) {
+            val text = device.executeShellCommand("run-as $packageName cat files/$id.json").trim()
+            if (text.startsWith("{")) result = JSONObject(text)
+            result != null
+        }
+        val record = result!!.put("check", suffix).put("expectedSuccess", expected)
+        checks.put(record)
+        assertTrue("Probe failed DNS resolution: $record", record.getBoolean("dnsResolved"))
+        assertEquals("Unexpected HTTP result: $record", expected, record.getBoolean("success"))
+        if (expected) assertEquals("bridge-probe-ok:$id:$packageName", record.getString("body"))
+        assertEquals(packageName, record.getString("packageName"))
+        assertEquals(id, record.getString("requestId"))
+        assertEquals("VPN should remain active during probes", if (suffix == "after-stop") CoreController.Status.STOPPED else CoreController.Status.RUNNING, CoreController.state.value.status)
+    }
+    private fun foregroundApp() {
+        device.executeShellCommand("am start -W -n dev.surgebridge.app/.MainActivity --activity-reorder-to-front")
+        assertTrue("Main application is not foreground", device.wait(Until.hasObject(By.pkg("dev.surgebridge.app")), 10000))
+        device.waitForIdle()
+    }
+    private fun awaitConnected() = waitUntil("VPN running", 30000) {
+        check(CoreController.state.value.status != CoreController.Status.ERROR) { "Native VPN failed: ${CoreController.state.value.message}" }
+        CoreController.state.value.status == CoreController.Status.RUNNING
+    }
+    private fun awaitStopped() = waitUntil("VPN stopped", 15000) { CoreController.state.value.status == CoreController.Status.STOPPED }
+    private fun waitUntil(description: String, timeout: Long = 15000, predicate: () -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + timeout
+        while (!predicate()) {
+            if (SystemClock.elapsedRealtime() >= deadline) error("Timed out waiting for $description; runtime=${CoreController.state.value}")
+            SystemClock.sleep(100)
+        }
+    }
+}

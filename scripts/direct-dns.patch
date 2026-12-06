@@ -1,0 +1,14 @@
+--- a/common/dialer/dialer.go
++++ b/common/dialer/dialer.go
+@@ -79,6 +79,11 @@
+ 				return nil, err
+ 			}
+ 		}
++		// Surge Bridge resolves direct destinations with [Host] and the configured
++		// DNS rules. A named bootstrap resolver is still used for proxy endpoints.
++		if options.DirectOutbound && !hasDomainResolver {
++			dnsQueryOptions.Transport = nil
++		}
+ 		if hasDomainResolver {
+ 			server = dialOptions.DomainResolver.Server
+ 		}
