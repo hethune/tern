@@ -8,6 +8,7 @@ import android.os.CancellationSignal
 import android.os.Handler
 import android.os.HandlerThread
 import android.system.OsConstants
+import dev.surgebridge.app.R
 import dev.surgebridge.core.RoutingMode
 import java.io.File
 import java.lang.reflect.InvocationTargetException
@@ -42,7 +43,7 @@ internal class ReflectiveLibboxBackend(
             Class.forName("go.Seq").getMethod("setContext", Context::class.java).invoke(null, context.applicationContext)
             val version = invoke(api, "version") as String
             require(version.removePrefix("v") == VERSION) { "Unsupported native engine version; expected $VERSION" }
-            require(clazz("CommandServer").methods.any { it.name.equals("newBridgeProber", true) }) { "Native engine lacks the Surge Bridge probe extension; rebuild libbox.aar." }
+            require(clazz("CommandServer").methods.any { it.name.equals("newBridgeProber", true) }) { "Native engine lacks the proxy probe extension; rebuild libbox.aar." }
             require(clazz("CommandServer").methods.any { it.name.equals("bridgeRoutingMode", true) }) { "Native engine lacks routing mode readback; rebuild libbox.aar." }
             require(clazz("Connection").methods.any { it.name == "getRuleOrdinal" }) { "Native engine lacks rule attribution; rebuild libbox.aar." }
             require(clazz("CommandServer").methods.any { it.name.equals("bridgeCloseWithTrafficTotals", true) }) { "Native engine lacks final traffic accounting; rebuild libbox.aar." }
@@ -298,7 +299,7 @@ internal class ReflectiveLibboxBackend(
     }
     private fun openTun(options: Any): Int {
         check(VpnService.prepare(service) == null) { "VPN permission was revoked" }
-        val builder = service.Builder().setSession("Surge Bridge").setMtu((get(options, "MTU") as Number).toInt()).setMetered(false)
+        val builder = service.Builder().setSession(service.getString(R.string.app_name)).setMtu((get(options, "MTU") as Number).toInt()).setMetered(false)
         listOf("Inet4Address", "Inet6Address").forEach { field -> iterate(get(options, field)).forEach { prefix ->
             builder.addAddress(invoke(prefix, "address") as String, (invoke(prefix, "prefix") as Number).toInt())
         } }

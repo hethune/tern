@@ -27,6 +27,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -108,7 +109,7 @@ class MainActivity : ComponentActivity() {
     val tabs = listOf(Page.Home to "首页", Page.Traffic to "流量", Page.Apps to "App")
     val icons = listOf(Icons.Default.Home, Icons.Default.Search, Icons.Default.Menu)
     Scaffold(topBar = {
-        TopAppBar(title = { Text(if (page == Page.Profiles) "配置管理" else "Surge Bridge") },
+        TopAppBar(title = { Text(if (page == Page.Profiles) "配置管理" else stringResource(R.string.app_name)) },
             navigationIcon = {
                 if (page == Page.Profiles) IconButton(onClick = { onNavigate(Page.Home) }) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回首页")

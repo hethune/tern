@@ -9,6 +9,7 @@ import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import dev.surgebridge.app.MainActivity
+import dev.surgebridge.app.R
 import dev.surgebridge.app.displayName
 import dev.surgebridge.app.formatTrafficBytes
 import dev.surgebridge.core.GroupProbeController
@@ -269,8 +270,8 @@ class SurgeVpnService : VpnService() {
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val launch = PendingIntent.getActivity(this, 1, home, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("Surge Bridge").setContentText(text)
+            .setSmallIcon(R.drawable.ic_tern)
+            .setContentTitle(getString(R.string.app_name)).setContentText(text)
             .apply { if (expanded != null) setStyle(NotificationCompat.BigTextStyle().bigText(expanded)) }
             .setOnlyAlertOnce(true).setSilent(true).setShowWhen(false).setOngoing(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)

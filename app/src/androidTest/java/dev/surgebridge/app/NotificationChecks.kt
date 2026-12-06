@@ -33,6 +33,8 @@ internal fun verifyRunningNotification(context: Context, profile: String, mode: 
         expanded.contains(profile) && expanded.contains(mode.displayName)
     }
     val compact = n.extras.getCharSequence(Notification.EXTRA_TEXT).toString()
+    assertEquals(context.getString(R.string.app_name), n.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+    assertEquals(R.drawable.ic_tern, n.smallIcon.resId)
     val expanded = n.extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString()
     assertTrue("Missing compact download/upload speeds", compact.startsWith("↓ ") && "↑ " in compact)
     assertTrue("Expanded notification lost live speeds", expanded.startsWith(compact))

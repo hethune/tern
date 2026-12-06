@@ -15,4 +15,4 @@ profile, credential, or certificate is included in this repository.
 
 The managed native checkout retains upstream license files. Distributions must include
 the applicable notices and corresponding source, including this project's native patch.
-Surge Bridge is an independent project; it is not an official Surge or sing-box client.
+Tern is an independent Android client that supports Surge profiles and uses sing-box.
