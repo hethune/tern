@@ -34,10 +34,13 @@ class ProfileExpander(private val maxDepth: Int = 32, private val maxEntries: In
             if (content.length > 10 * 1024 * 1024) { error("RESOURCE_TOO_LARGE", "Resource exceeds the 10 MiB limit", at); return null }
             return key to content
         }
-        fun combine(children: List<Condition>): Condition = if (children.size == 1) children.first() else Condition("OR", children = children)
+        fun combine(children: List<Condition>): Condition = if (children.size == 1) children.first() else Condition("OR", children = children, expandedSet = true)
         fun expandCondition(c: Condition, base: String, stack: List<String>, at: SourceLocation): Condition {
             if (stack.size > maxDepth || ++entries > maxEntries) { error("RESOURCE_LIMIT", "Dependency expansion exceeds its depth or entry limit", at); return c }
-            if (c.type !in setOf("RULE-SET", "DOMAIN-SET")) return c.copy(children = c.children.map { expandCondition(it, base, stack, at) })
+            if (c.type !in setOf("RULE-SET", "DOMAIN-SET")) {
+                if (c.children.isEmpty()) return c
+                return c.copy(children = c.children.map { expandCondition(it, base, stack, at) }, declaredExpression = c.expression())
+            }
             val key = canonical(c.value, base)
             if (key in stack) { error("RESOURCE_CYCLE", "Rule resources contain a circular reference", at); return c }
             val inline = original.inlineRuleSets[key]
@@ -61,7 +64,7 @@ class ProfileExpander(private val maxDepth: Int = 32, private val maxEntries: In
                             if (line.startsWith('.')) Condition("DOMAIN-SUFFIX", line.substring(1)) else Condition("DOMAIN", line)
                         } else SurgeSyntax.condition(line, allowNoResolve = true)
                         require(!containsExcluded(condition)) { "HTTP/process/FINAL rules cannot be expanded in a rule set" }
-                        children.add(expandCondition(condition, resource.first, stack + key, loc))
+                        children.add(expandCondition(condition.copy(source = loc), resource.first, stack + key, loc))
                     }
                 } catch (e: IllegalArgumentException) {
                     error("RESOURCE_SYNTAX", e.message ?: "Invalid rule-set syntax", loc)

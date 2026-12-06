@@ -1,0 +1,230 @@
+--- a/adapter/inbound.go
++++ b/adapter/inbound.go
+@@ -56,9 +56,10 @@
+ 
+ 	// power report
+ 
+-	RouteRule     string
+-	RouteOutbound string
+-	OutboundChain []Outbound
++	RouteRule        string
++	RouteRuleOrdinal int32
++	RouteOutbound    string
++	OutboundChain    []Outbound
+ 
+ 	// sniffer
+ 
+--- a/route/route.go
++++ b/route/route.go
+@@ -107,12 +107,13 @@
+ 	if deadline.NeedAdditionalReadDeadline(conn) {
+ 		conn = deadline.NewConn(conn)
+ 	}
+-	selectedRule, _, buffers, _, err := r.matchRule(ctx, &metadata, conn, nil)
++	selectedRule, selectedIndex, buffers, _, err := r.matchRule(ctx, &metadata, conn, nil)
+ 	if err != nil {
+ 		return err
+ 	}
+ 	var selectedOutbound adapter.Outbound
+ 	if selectedRule != nil {
++		metadata.RouteRuleOrdinal = int32(selectedIndex + 1)
+ 		switch action := selectedRule.Action().(type) {
+ 		case *R.RuleActionRoute:
+ 			var loaded bool
+@@ -132,6 +133,7 @@
+ 				return E.New("outbound not found: ", action.Outbound)
+ 			}
+ 		case *R.RuleActionReject:
++			r.recordRuleRejection(metadata, selectedRule)
+ 			buf.ReleaseMulti(buffers)
+ 			if action.Method == C.RuleActionRejectMethodReply {
+ 				return E.New("reject method `reply` is not supported for TCP connections")
+@@ -280,13 +282,14 @@
+ 	if metadata.InboundType == C.TypeTun && metadata.Protocol == C.ProtocolDNS {
+ 		return r.hijackDNSPacket(ctx, conn, nil, metadata, onClose)
+ 	}
+-	selectedRule, _, _, packetBuffers, err := r.matchRule(ctx, &metadata, nil, conn)
++	selectedRule, selectedIndex, _, packetBuffers, err := r.matchRule(ctx, &metadata, nil, conn)
+ 	if err != nil {
+ 		return err
+ 	}
+ 	var selectedOutbound adapter.Outbound
+ 	var selectReturn bool
+ 	if selectedRule != nil {
++		metadata.RouteRuleOrdinal = int32(selectedIndex + 1)
+ 		switch action := selectedRule.Action().(type) {
+ 		case *R.RuleActionRoute:
+ 			var loaded bool
+@@ -306,6 +309,7 @@
+ 				return E.New("outbound not found: ", action.Outbound)
+ 			}
+ 		case *R.RuleActionReject:
++			r.recordRuleRejection(metadata, selectedRule)
+ 			N.ReleaseMultiPacketBuffer(packetBuffers)
+ 			if action.Method == C.RuleActionRejectMethodReply {
+ 				return E.New("reject method `reply` is not supported for UDP connections")
+@@ -368,6 +372,7 @@
+ 		if !currentRule.Match(&metadata) {
+ 			continue
+ 		}
++		metadata.RouteRuleOrdinal = int32(currentRuleIndex + 1)
+ 		ruleDescription := currentRule.String()
+ 		if ruleDescription != "" {
+ 			r.logger.DebugContext(ctx, "pre-match[", currentRuleIndex, "] ", currentRule, " => ", currentRule.Action())
+@@ -447,6 +452,7 @@
+ 			if rejectErr == nil && metadata.Network == N.NetworkICMP {
+ 				return continueResult
+ 			}
++			r.recordRuleRejection(metadata, currentRule)
+ 			if errors.Is(rejectErr, R.ErrDrop) {
+ 				return adapter.PreMatchResult{Action: adapter.PreMatchDrop}
+ 			}
+@@ -466,7 +472,19 @@
+ 			return continueResult
+ 		}
+ 	}
++	metadata.RouteRuleOrdinal = 0
+ 	return r.preMatchFlow(ctx, &metadata, packetDestination, nil, "")
++}
++
++// Reject decisions return before a connection tracker can wrap a socket.
++func (r *Router) recordRuleRejection(metadata adapter.InboundContext, rule adapter.Rule) {
++	for _, tracker := range r.trackers {
++		if observer, ok := tracker.(interface {
++			RecordRuleRejection(adapter.InboundContext, adapter.Rule)
++		}); ok {
++			observer.RecordRuleRejection(metadata, rule)
++		}
++	}
+ }
+ 
+ func applyRouteOptionsOverride(metadata *adapter.InboundContext, routeOptions *R.RuleActionRouteOptions) {
+--- a/common/trafficcontrol/manager.go
++++ b/common/trafficcontrol/manager.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -96,7 +97,11 @@
+ 		return
+ 	}
+ 	metadata.ClosedAt = closedAt
+-	metadataCopy := *metadata
++	m.publishClosed(*metadata)
++}
++
++// Caller holds closedConnectionsAccess. Release it before notifying subscribers.
++func (m *Manager) publishClosed(metadataCopy TrackerMetadata) {
+ 	if m.closedConnections.Len() >= closedConnectionsLimit {
+ 		evicted := m.closedConnections.PopFront()
+ 		m.closedUploadTotal += evicted.Upload.Load()
+@@ -106,9 +111,22 @@
+ 	m.closedConnectionsAccess.Unlock()
+ 	m.eventSubscriber.Emit(ConnectionEvent{
+ 		Type:     ConnectionEventClosed,
+-		ID:       metadata.ID,
++		ID:       metadataCopy.ID,
+ 		Metadata: &metadataCopy,
+-		ClosedAt: closedAt,
++		ClosedAt: metadataCopy.ClosedAt,
++	})
++}
++
++func (m *Manager) RecordRuleRejection(metadata adapter.InboundContext, rule adapter.Rule) {
++	id, err := uuid.NewV4()
++	if err != nil {
++		return
++	}
++	now := time.Now()
++	m.closedConnectionsAccess.Lock()
++	m.publishClosed(TrackerMetadata{
++		ID: id, Metadata: metadata, Rule: rule, Outbound: "REJECT", OutboundType: "block",
++		CreatedAt: now, ClosedAt: now, Upload: new(atomic.Int64), Download: new(atomic.Int64),
+ 	})
+ }
+ 
+--- a/daemon/started_service.proto
++++ b/daemon/started_service.proto
+@@ -200,6 +200,7 @@
+   string outboundType = 20;
+   repeated string chainList = 21;
+   ProcessInfo processInfo = 22;
++  int32 ruleOrdinal = 23;
+ }
+ 
+ message ProcessInfo {
+--- a/daemon/started_service.pb.go
++++ b/daemon/started_service.pb.go
+@@ -1282,6 +1282,7 @@
+ 	OutboundType  string                 `protobuf:"bytes,20,opt,name=outboundType,proto3" json:"outboundType,omitempty"`
+ 	ChainList     []string               `protobuf:"bytes,21,rep,name=chainList,proto3" json:"chainList,omitempty"`
+ 	ProcessInfo   *ProcessInfo           `protobuf:"bytes,22,opt,name=processInfo,proto3" json:"processInfo,omitempty"`
++	RuleOrdinal   int32                  `protobuf:"varint,23,opt,name=ruleOrdinal,proto3" json:"ruleOrdinal,omitempty"`
+ 	unknownFields protoimpl.UnknownFields
+ 	sizeCache     protoimpl.SizeCache
+ }
+@@ -1468,6 +1469,13 @@
+ 		return x.ProcessInfo
+ 	}
+ 	return nil
++}
++
++func (x *Connection) GetRuleOrdinal() int32 {
++	if x != nil {
++		return x.RuleOrdinal
++	}
++	return 0
+ }
+ 
+ type ProcessInfo struct {
+@@ -7531,7 +7539,7 @@
+ 	"\bclosedAt\x18\x06 \x01(\x03R\bclosedAt\"Y\n" +
+ 	"\x10ConnectionEvents\x12/\n" +
+ 	"\x06events\x18\x01 \x03(\v2\x17.daemon.ConnectionEventR\x06events\x12\x14\n" +
+-	"\x05reset\x18\x02 \x01(\bR\x05reset\"\x95\x05\n" +
++	"\x05reset\x18\x02 \x01(\bR\x05reset\"\xb7\x05\n" +
+ 	"\n" +
+ 	"Connection\x12\x0e\n" +
+ 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
+@@ -7556,7 +7564,8 @@
+ 	"\boutbound\x18\x13 \x01(\tR\boutbound\x12\"\n" +
+ 	"\foutboundType\x18\x14 \x01(\tR\foutboundType\x12\x1c\n" +
+ 	"\tchainList\x18\x15 \x03(\tR\tchainList\x125\n" +
+-	"\vprocessInfo\x18\x16 \x01(\v2\x13.daemon.ProcessInfoR\vprocessInfo\"\xa5\x01\n" +
++	"\vprocessInfo\x18\x16 \x01(\v2\x13.daemon.ProcessInfoR\vprocessInfo\x12 \n" +
++	"\vruleOrdinal\x18\x17 \x01(\x05R\vruleOrdinal\"\xa5\x01\n" +
+ 	"\vProcessInfo\x12\x1c\n" +
+ 	"\tprocessId\x18\x01 \x01(\rR\tprocessId\x12\x16\n" +
+ 	"\x06userId\x18\x02 \x01(\x05R\x06userId\x12\x1a\n" +
+--- a/daemon/started_service.go
++++ b/daemon/started_service.go
+@@ -1078,6 +1078,7 @@
+ 		UplinkTotal:   uplinkTotal,
+ 		DownlinkTotal: downlinkTotal,
+ 		Rule:          rule,
++		RuleOrdinal:   metadata.Metadata.RouteRuleOrdinal,
+ 		Outbound:      metadata.Outbound,
+ 		OutboundType:  metadata.OutboundType,
+ 		ChainList:     metadata.Chain,
+--- a/experimental/libbox/command_types.go
++++ b/experimental/libbox/command_types.go
+@@ -286,6 +286,7 @@
+ 	UplinkTotal   int64
+ 	DownlinkTotal int64
+ 	Rule          string
++	RuleOrdinal   int32
+ 	Outbound      string
+ 	OutboundType  string
+ 	chainList     []string
+@@ -402,6 +403,7 @@
+ 		UplinkTotal:   conn.UplinkTotal,
+ 		DownlinkTotal: conn.DownlinkTotal,
+ 		Rule:          conn.Rule,
++		RuleOrdinal:   conn.RuleOrdinal,
+ 		Outbound:      conn.Outbound,
+ 		OutboundType:  conn.OutboundType,
+ 		chainList:     conn.ChainList,

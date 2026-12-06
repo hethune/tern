@@ -174,7 +174,7 @@ class ProfileParser {
                     else -> {
                         if (section.startsWith("Ruleset ", ignoreCase = true)) {
                             val name = section.substringAfter(' ').trim()
-                            inlineSets.getOrPut(name) { mutableListOf() }.add(SurgeSyntax.condition(line, allowNoResolve = true))
+                            inlineSets.getOrPut(name) { mutableListOf() }.add(SurgeSyntax.condition(line, allowNoResolve = true).copy(source = at))
                         } else {
                             // Do not retain arbitrary ignored payloads: these can contain private keys and passwords.
                             ignored.add(IgnoredEntry(section, "Content omitted", at))

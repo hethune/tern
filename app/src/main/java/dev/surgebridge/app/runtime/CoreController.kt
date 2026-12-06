@@ -4,6 +4,9 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
 import dev.surgebridge.core.Profile
+import dev.surgebridge.core.RuleAttribution
+import dev.surgebridge.core.SourceLocation
+import dev.surgebridge.core.RoutingMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,24 +20,63 @@ import org.json.JSONObject
 /** One process owns both the activity and VPN service. Credentials never enter an Intent. */
 object CoreController {
     enum class Status { STOPPED, STARTING, RUNNING, STOPPING, ERROR }
-    data class CoreState(val status: Status = Status.STOPPED, val profileName: String = "", val message: String = "")
+    data class CoreState(val status: Status = Status.STOPPED, val profileName: String = "", val message: String = "",
+        val mode: RoutingMode = RoutingMode.RULE_BASED, val globalTarget: String? = null, val reconnectRequired: Boolean = false)
     data class RuntimeLog(val time: Long = System.currentTimeMillis(), val message: String)
     data class ConnectionRecord(
         val id: String, val packages: List<String>, val destination: String,
         val domain: String, val network: String, val rule: String, val outbound: String,
-        val chain: List<String>, val upload: Long, val download: Long, val closed: Boolean
-    )
-    internal data class StartRequest(val config: String, val name: String, val profile: Profile?)
+        val chain: List<String>, val upload: Long, val download: Long, val closed: Boolean,
+        val createdAt: Long = 0, val closedAt: Long? = null, val uid: Int? = null,
+        val blocked: Boolean = false, val ruleLocation: SourceLocation? = null,
+        val policy: String = "", val routePath: List<String> = emptyList()
+    ) {
+        val host: String get() = domain.ifBlank {
+            when {
+                destination.startsWith("[") -> destination.substringAfter('[').substringBefore(']')
+                destination.count { it == ':' } == 1 -> destination.substringBefore(':')
+                else -> destination
+            }
+        }
+        val port: Int? get() = when {
+            destination.startsWith("[") -> destination.substringAfter("]:", "").toIntOrNull()
+            destination.count { it == ':' } == 1 -> destination.substringAfter(':').toIntOrNull()
+            else -> null
+        }
+    }
+    internal data class StartRequest(val config: String, val name: String, val profile: Profile?,
+        val mode: RoutingMode = RoutingMode.RULE_BASED, val globalTarget: String? = null,
+        val ruleAttributions: Map<Int, RuleAttribution> = emptyMap(), val profileId: String? = null)
     private val requests = ConcurrentHashMap<String, StartRequest>()
     private val secrets = linkedSetOf<String>()
     private val terminalColors = Regex("\u001B\\[[0-9;]*m")
     private val mutableState = MutableStateFlow(CoreState())
     private val mutableLogs = MutableStateFlow<List<RuntimeLog>>(emptyList())
-    private val mutableConnections = MutableStateFlow<List<ConnectionRecord>>(emptyList())
+    internal val trafficHistory = TrafficHistory()
     val state: StateFlow<CoreState> = mutableState.asStateFlow()
     val logs: StateFlow<List<RuntimeLog>> = mutableLogs.asStateFlow()
-    val connections: StateFlow<List<ConnectionRecord>> = mutableConnections.asStateFlow()
+    val connections: StateFlow<List<ConnectionRecord>> = trafficHistory.records
+    internal val policyVisible = MutableStateFlow(false)
+    private val mutableProxyHealth = MutableStateFlow<Map<String, ProxyHealth>>(emptyMap())
+    val proxyHealth: StateFlow<Map<String, ProxyHealth>> = mutableProxyHealth.asStateFlow()
+    fun setPolicyVisible(visible: Boolean) { policyVisible.value = visible }
+    fun retestProxy(name: String? = null) { activeService?.retestProxy(name) }
+    private var healthOwner: SurgeVpnService? = null
+    @Synchronized internal fun reportProxyHealth(owner: SurgeVpnService, results: Map<String, ProxyHealth>) {
+        if (activeService === owner) {
+            healthOwner = owner
+            mutableProxyHealth.value = results
+        }
+    }
+    @Synchronized internal fun clearProxyHealth(owner: SurgeVpnService) {
+        if (healthOwner === owner) {
+            healthOwner = null
+            mutableProxyHealth.value = emptyMap()
+        }
+    }
+
     @Volatile internal var activeService: SurgeVpnService? = null
+    @Volatile internal var activeProfileId: String? = null
 
     suspend fun checkConfig(context: Context, json: String): Result<Unit> = withContext(Dispatchers.IO) {
         rememberSecrets(json)
@@ -42,11 +84,13 @@ object CoreController {
             .recoverCatching { throw IllegalStateException(sanitize(it.message ?: "Native configuration validation failed")) }
     }
 
-    fun start(context: Context, json: String, profileName: String, profile: Profile? = null) {
+    fun start(context: Context, json: String, profileName: String, profile: Profile? = null,
+              mode: RoutingMode = RoutingMode.RULE_BASED, globalTarget: String? = null,
+              ruleAttributions: Map<Int, RuleAttribution> = emptyMap(), profileId: String? = null) {
         if (state.value.status == Status.STOPPING) { log("Wait for the previous VPN service to stop."); return }
         rememberSecrets(json)
         val token = UUID.randomUUID().toString()
-        requests[token] = StartRequest(json, profileName, profile)
+        requests[token] = StartRequest(json, profileName, profile, mode, globalTarget, ruleAttributions, profileId)
         publish(Status.STARTING, profileName)
         try {
             ContextCompat.startForegroundService(context, Intent(context, SurgeVpnService::class.java)
@@ -68,19 +112,18 @@ object CoreController {
     suspend fun closeConnections(): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching { (activeService ?: error("VPN is not running")).closeConnections() }
     }
+    suspend fun changeMode(mode: RoutingMode, target: String?) = withContext(Dispatchers.IO) {
+        (activeService ?: error("VPN is not running")).setRoutingMode(mode, target)
+    }
+    internal fun routingConfirmed(mode: RoutingMode, target: String?, reconnectRequired: Boolean = false) {
+        mutableState.value = mutableState.value.copy(mode = mode, globalTarget = target, reconnectRequired = reconnectRequired)
+    }
     internal fun takeRequest(token: String?): StartRequest? = token?.let(requests::remove)
-    @Synchronized internal fun resetConnections() { mutableConnections.value = emptyList() }
-    @Synchronized internal fun connection(record: ConnectionRecord) {
-        mutableConnections.value = (mutableConnections.value.filterNot { it.id == record.id } + record).takeLast(500)
-    }
-    @Synchronized internal fun connectionDelta(id: String, upload: Long, download: Long, closed: Boolean) {
-        mutableConnections.value = mutableConnections.value.map {
-            if (it.id == id) it.copy(upload = it.upload + upload, download = it.download + download, closed = it.closed || closed) else it
-        }
-    }
-    internal fun publish(status: Status, name: String = "", message: String = "") {
+
+    internal fun publish(status: Status, name: String = "", message: String = "",
+                         mode: RoutingMode = mutableState.value.mode, globalTarget: String? = mutableState.value.globalTarget) {
         val safe = sanitize(message)
-        mutableState.value = CoreState(status, name, safe)
+        mutableState.value = CoreState(status, name, safe, mode, globalTarget)
         if (safe.isNotBlank()) log(safe)
     }
     @Synchronized private fun rememberSecrets(json: String) {

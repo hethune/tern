@@ -35,7 +35,12 @@ public final class ProbeActivity extends Activity {
             URL url = new URL(value);
             boolean publicCheck = url.toString().equals("https://www.gstatic.com/generate_204");
             // Only synthetic origins and a fixed credential-free HTTPS connectivity check are allowed.
-            if (!publicCheck && (!url.getProtocol().equals("http") || !(url.getHost().endsWith(".bridge.test") || url.getHost().equals("10.0.2.2")))) throw new IllegalArgumentException("Not a controlled probe URL");
+            String host = url.getHost();
+            boolean fixtureHost = host.endsWith(".bridge.test") || host.equals("10.0.2.2")
+                    || host.equals("192.0.2.1") || host.equals("198.51.100.10");
+            if (!publicCheck && (!url.getProtocol().equals("http") || !fixtureHost)) {
+                throw new IllegalArgumentException("Not a controlled probe URL");
+            }
             JSONArray addresses = new JSONArray();
             for (InetAddress address : InetAddress.getAllByName(url.getHost())) addresses.put(address.getHostAddress());
             result.put("addresses", addresses);

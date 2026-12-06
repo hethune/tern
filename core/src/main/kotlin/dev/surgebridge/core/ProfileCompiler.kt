@@ -20,6 +20,7 @@ class ProfileCompiler {
     private class Session(val profile: Profile, val overrides: RuntimeOverrides) {
         private val diagnostics = mutableListOf<Diagnostic>()
         private val sources = linkedMapOf<String, SourceLocation>()
+        private val attributions = linkedMapOf<Int, RuleAttribution>()
         private val countries = linkedSetOf<String>()
         private val names = (profile.proxies.map { it.name } + profile.groups.map { it.name } + listOf("DIRECT", "REJECT")).toSet()
         private val allocated = names.toMutableSet()
@@ -55,10 +56,24 @@ class ProfileCompiler {
             val rules = mutableListOf<JsonObject>()
             // DNS is infrastructure: it must be consumed locally before app routing to retain domain metadata.
             rules.add(obj("port" to listOf(53), "action" to "hijack-dns"))
+            rules.add(withAction(obj("clash_mode" to RoutingMode.DIRECT.nativeName), "DIRECT"))
+            attributions[rules.lastIndex] = RuleAttribution("全局直连", "DIRECT")
+            val globalTargets = profile.globalProxyTargets()
+            if (overrides.mode == RoutingMode.GLOBAL && overrides.globalTarget !in globalTargets) {
+                issue("GLOBAL_TARGET_REQUIRED", "Global mode needs a proxy or a proxy-only group")
+            }
+            if (globalTargets.isNotEmpty()) {
+                val selector = profile.globalSelectorTag()
+                outbounds.add(obj("type" to "selector", "tag" to selector, "outbounds" to globalTargets,
+                    "default" to (overrides.globalTarget?.takeIf { it in globalTargets } ?: globalTargets.first())))
+                rules.add(withAction(obj("clash_mode" to RoutingMode.GLOBAL.nativeName), selector))
+                attributions[rules.lastIndex] = RuleAttribution("全局代理", selector, hidePolicy = true)
+            }
             for (app in overrides.apps) {
                 if (!Regex("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+").matches(app.packageName)) issue("INVALID_PACKAGE", "Invalid Android package name: ${app.packageName}")
                 checkTarget(app.policy, SourceLocation("app:${app.packageName}"))
                 rules.add(withAction(obj("package_name" to listOf(app.packageName)), app.policy))
+                attributions[rules.lastIndex] = RuleAttribution("App · ${app.packageName}", app.policy)
             }
             overrides.apps.groupBy { it.packageName }.filterValues { it.size > 1 }.keys.forEach { issue("DUPLICATE_APP", "Multiple overrides for package $it") }
             for (rule in profile.rules) {
@@ -80,9 +95,24 @@ class ProfileCompiler {
                         sources[(rules.size - 1).toString()] = rule.location
                     }
                 }
-                val matcher = condition(rule.condition, rule.location) ?: continue
-                rules.add(withAction(matcher, rule.policy))
-                sources[(rules.size - 1).toString()] = rule.location
+                // Entries of a top-level rule set share one resolution guard and policy.
+                // Emit each entry separately so the native decision identifies its source line.
+                fun emitTerminal(c: Condition) {
+                    if (c.expandedSet) {
+                        c.children.forEach(::emitTerminal)
+                        return
+                    }
+                    val location = c.source ?: rule.location
+                    val matcher = condition(c, location) ?: return
+                    // libbox discovers its mode names from matchers.
+                    if (c.type == "FINAL") matcher.addProperty("clash_mode", RoutingMode.RULE_BASED.nativeName)
+                    rules.add(withAction(matcher, rule.policy))
+                    sources[rules.lastIndex.toString()] = location
+                    val modifiers = (rule.options + if (rule.condition.noResolve || c.noResolve) listOf("no-resolve") else emptyList()).distinct()
+                    val description = (listOf(c.expression()) + modifiers).joinToString(",")
+                    attributions[rules.lastIndex] = RuleAttribution(description, rule.policy, location)
+                }
+                emitTerminal(rule.condition)
             }
             val ruleSets = countries.map { country -> obj("type" to "local", "tag" to "geoip-$country", "format" to "binary", "path" to "geoip/geoip-$country.srs") }
             val dnsRules = mutableListOf<JsonObject>()
@@ -102,10 +132,11 @@ class ProfileCompiler {
                 "inbounds" to listOf(obj("type" to "tun", "tag" to tunTag, "address" to listOf("172.19.0.1/30", "fdfe:dcba:9876::1/126"), "mtu" to 1500, "auto_route" to true, "strict_route" to true, "stack" to "mixed")),
                 "outbounds" to outbounds,
                 "route" to obj("rules" to rules, "rule_set" to ruleSets, "auto_detect_interface" to true, "find_process" to true, "default_domain_resolver" to upstreamTags.first()),
-                "experimental" to obj("cache_file" to obj("enabled" to true, "path" to "cache.db", "store_fakeip" to true))
+                "experimental" to obj("cache_file" to obj("enabled" to true, "path" to "cache.db", "store_fakeip" to true),
+                    "clash_api" to obj("default_mode" to overrides.mode.nativeName))
             )
             // No implicit final route: an explicit FINAL rule is required and emitted as a terminal rule.
-            return CompileResult(if (diagnostics.any { it.severity == Severity.ERROR }) null else GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create().toJson(root), diagnostics.distinct(), sources)
+            return CompileResult(if (diagnostics.any { it.severity == Severity.ERROR }) null else GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create().toJson(root), diagnostics.distinct(), sources, attributions)
         }
 
         private fun validateReferences() {

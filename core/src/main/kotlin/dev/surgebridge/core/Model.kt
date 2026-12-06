@@ -2,11 +2,35 @@ package dev.surgebridge.core
 
 
 enum class Severity { INFO, WARNING, ERROR }
-data class SourceLocation(val source: String = "profile", val line: Int = 0)
+data class SourceLocation(val source: String = "profile", val line: Int = 0) {
+    /** Resource URLs may carry credentials in userinfo or signed query parameters. */
+    fun forDisplay(): SourceLocation {
+        if (!source.contains("://")) return this
+        val safe = runCatching {
+            val uri = java.net.URI(source)
+            val file = uri.path.orEmpty().substringAfterLast('/').takeIf {
+                it.matches(Regex("[A-Za-z0-9_.-]{1,100}\\.(?:conf|list|txt|rules|srs)", RegexOption.IGNORE_CASE))
+            }
+            listOfNotNull(uri.host, file).joinToString("/")
+        }.getOrNull().orEmpty().ifBlank { "规则资源" }
+        return copy(source = safe)
+    }
+}
 data class Diagnostic(val code: String, val message: String, val severity: Severity, val location: SourceLocation = SourceLocation())
 data class Proxy(val name: String, val protocol: String, val server: String, val port: Int, val options: Map<String, String> = emptyMap(), val location: SourceLocation = SourceLocation())
 data class PolicyGroup(val name: String, val type: String, val members: List<String>, val options: Map<String, String> = emptyMap(), val location: SourceLocation = SourceLocation())
-data class Condition(val type: String, val value: String = "", val children: List<Condition> = emptyList(), val noResolve: Boolean = false)
+data class Condition(
+    val type: String, val value: String = "", val children: List<Condition> = emptyList(),
+    val noResolve: Boolean = false, val source: SourceLocation? = null,
+    val expandedSet: Boolean = false, val declaredExpression: String? = null
+) {
+    internal fun expression(): String {
+        declaredExpression?.let { return it }
+        if (children.isNotEmpty()) return children.joinToString(prefix = "$type,(", postfix = ")") { "(${it.expression()})" }
+        val displayValue = if (type in setOf("RULE-SET", "DOMAIN-SET")) SourceLocation(value).forDisplay().source else value
+        return listOf(type, displayValue).filter { it.isNotEmpty() }.joinToString(",")
+    }
+}
 data class Rule(val condition: Condition, val policy: String, val options: List<String> = emptyList(), val location: SourceLocation = SourceLocation())
 data class HostMapping(val pattern: String, val values: List<String>, val location: SourceLocation = SourceLocation())
 data class IgnoredEntry(val section: String, val text: String, val location: SourceLocation)
@@ -26,9 +50,13 @@ data class AppOverride(val packageName: String, val policy: String)
 data class RuntimeOverrides(
     val apps: List<AppOverride> = emptyList(),
     val selections: Map<String, String> = emptyMap(),
-    val credentials: Map<String, Map<String, String>> = emptyMap()
+    val credentials: Map<String, Map<String, String>> = emptyMap(),
+    val mode: RoutingMode = RoutingMode.RULE_BASED,
+    val globalTarget: String? = null
 )
-data class CompileResult(val json: String?, val diagnostics: List<Diagnostic>, val ruleSources: Map<String, SourceLocation> = emptyMap()) {
+/** Zero-based native terminal rule index is the key in CompileResult.ruleAttributions. */
+data class RuleAttribution(val description: String, val policy: String, val location: SourceLocation? = null, val hidePolicy: Boolean = false)
+data class CompileResult(val json: String?, val diagnostics: List<Diagnostic>, val ruleSources: Map<String, SourceLocation> = emptyMap(), val ruleAttributions: Map<Int, RuleAttribution> = emptyMap()) {
     val canActivate: Boolean get() = json != null && diagnostics.none { it.severity == Severity.ERROR }
 }
 

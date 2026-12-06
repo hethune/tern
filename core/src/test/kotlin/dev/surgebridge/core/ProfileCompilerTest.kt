@@ -14,7 +14,9 @@ class ProfileCompilerTest {
     }
     private fun profile(vararg rules: Rule) = Profile(proxies = listOf(ss), rules = rules.toList() + Rule(Condition("FINAL"), "DIRECT"))
     private fun json(result: CompileResult): JsonObject { assertTrue(result.diagnostics.toString(), result.canActivate); return JsonParser().parse(result.json).asJsonObject }
+    /** These cases exercise the effective order when the profile is in Rule mode. */
     private fun routeRules(root: JsonObject) = root.getAsJsonObject("route").getAsJsonArray("rules").map { it.asJsonObject }
+        .filter { it["clash_mode"]?.asString in setOf(null, RoutingMode.RULE_BASED.nativeName) }
 
     @Test fun arbitraryNamesAndAppOverridesDoNotDependOnExample() {
         val result = compile("""

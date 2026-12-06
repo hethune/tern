@@ -8,6 +8,7 @@ import android.os.CancellationSignal
 import android.os.Handler
 import android.os.HandlerThread
 import android.system.OsConstants
+import dev.surgebridge.core.RoutingMode
 import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
@@ -15,13 +16,20 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface as JavaInterface
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executor
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 /**
  * Isolates the gomobile ABI. Reflection also lets a configuration-only build explain a
  * missing native artifact instead of installing a fake VPN. All calls target the pinned
  * 1.14.4 API; an unknown ABI fails before TUN activation.
  */
-internal class ReflectiveLibboxBackend(private val service: SurgeVpnService) {
+internal class ReflectiveLibboxBackend(
+    private val service: SurgeVpnService,
+    private val ruleAttributions: Map<Int, dev.surgebridge.core.RuleAttribution> = emptyMap()
+) {
+    private var trafficSession: Long? = null
     companion object {
         const val VERSION = "1.14.4"
         private const val PREFIX = "io.nekohasekai.libbox."
@@ -34,7 +42,9 @@ internal class ReflectiveLibboxBackend(private val service: SurgeVpnService) {
             Class.forName("go.Seq").getMethod("setContext", Context::class.java).invoke(null, context.applicationContext)
             val version = invoke(api, "version") as String
             require(version.removePrefix("v") == VERSION) { "Unsupported native engine version; expected $VERSION" }
-            require(clazz("CommandServer").methods.any { it.name.equals("bridgeURLTest", true) }) { "Native engine lacks the Surge Bridge probe extension; rebuild libbox.aar." }
+            require(clazz("CommandServer").methods.any { it.name.equals("newBridgeProber", true) }) { "Native engine lacks the Surge Bridge probe extension; rebuild libbox.aar." }
+            require(clazz("CommandServer").methods.any { it.name.equals("bridgeRoutingMode", true) }) { "Native engine lacks routing mode readback; rebuild libbox.aar." }
+            require(clazz("Connection").methods.any { it.name == "getRuleOrdinal" }) { "Native engine lacks rule attribution; rebuild libbox.aar." }
             val root = File(context.noBackupFilesDir, "core").apply { mkdirs() }
             val temp = File(context.cacheDir, "core").apply { mkdirs() }
             val options = construct("SetupOptions")
@@ -103,6 +113,8 @@ internal class ReflectiveLibboxBackend(private val service: SurgeVpnService) {
         private fun strings(values: List<String>): Any = iterator("StringIterator", values)
     }
     private val connectivity = service.getSystemService(ConnectivityManager::class.java)
+    private val probeLifetime = ReentrantReadWriteLock()
+    @Volatile private var prober: Any? = null
     private var server: Any? = null
     private var client: Any? = null
     private var logClient: Any? = null
@@ -128,15 +140,32 @@ internal class ReflectiveLibboxBackend(private val service: SurgeVpnService) {
             server = native
             invoke(native, "start")
             invoke(native, "startOrReloadService", json, construct("OverrideOptions"))
+            prober = invoke(native, "newBridgeProber")
             client = invoke(clazz("Libbox"), "newStandaloneCommandClient")
-            attachLogs()
+            val session = CoreController.trafficHistory.begin()
+            trafficSession = session
+            attachLogs(session)
         } catch (error: Exception) { close(); throw error }
     }
     @Synchronized fun select(group: String, member: String) { invoke(client ?: error("Engine not running"), "selectOutbound", group, member) }
+    fun confirmedMode(): RoutingMode {
+        val value = invoke(server ?: error("Engine not running"), "bridgeRoutingMode")
+        return RoutingMode.entries.first { it.nativeName == value }
+    }
+    fun setRoutingMode(mode: RoutingMode) {
+        invoke(client ?: error("Engine not running"), "setClashMode", mode.nativeName)
+        check(confirmedMode() == mode) { "Engine did not confirm requested routing mode" }
+    }
     @Synchronized fun closeConnections() { invoke(client ?: error("Engine not running"), "closeConnections") }
-    // Service mutex prevents close while probing; native probe itself has a bounded timeout.
-    @Synchronized fun probe(member: String, url: String, timeoutMs: Long): Long = (invoke(server ?: error("Engine not running"), "bridgeURLTest", member, url, timeoutMs) as Number).toLong()
-    private fun attachLogs() {
+    fun probe(member: String, url: String, timeoutMs: Long): Long = probeLifetime.read {
+        (invoke(prober ?: error("Engine not running"), "urlTest", member, url, timeoutMs) as Number).toLong()
+    }
+    @Synchronized fun resetProbeNetwork() {
+        val previous = prober ?: return
+        prober = invoke(server ?: return, "newBridgeProber")
+        invoke(previous, "cancel")
+    }
+    private fun attachLogs(session: Long) {
         val options = construct("CommandClientOptions")
         invoke(options, "addCommand", 0) // CommandLog in pinned libbox.
         invoke(options, "addCommand", 4) // CommandConnections in pinned libbox.
@@ -144,7 +173,7 @@ internal class ReflectiveLibboxBackend(private val service: SurgeVpnService) {
         val handler = proxy("CommandClientHandler") { name, args ->
             when (name) {
                 "writelogs" -> iterate(args[0]).forEach { CoreController.log(get(it, "Message") as String) }
-                "writeconnectionevents" -> connectionEvents(args[0]!!)
+                "writeconnectionevents" -> connectionEvents(session, args[0]!!)
                 "disconnected" -> CoreController.log("Native log stream disconnected")
             }
             null
@@ -153,31 +182,48 @@ internal class ReflectiveLibboxBackend(private val service: SurgeVpnService) {
         logClient = stream
         invoke(stream, "connect")
     }
-    private fun connectionEvents(events: Any) {
-        if (get(events, "Reset") == true) CoreController.resetConnections()
-        iterate(invoke(events, "iterator")).forEach { event ->
+    private fun connectionEvents(session: Long, events: Any) {
+        val changes = iterate(invoke(events, "iterator")).map { event ->
             val type = (get(event, "Type") as Number).toInt()
             val id = get(event, "ID") as String
             val connection = get(event, "Connection")
-            if (connection != null) {
+            if (connection == null) {
+                val closedAt = if (type == 2) (get(event, "ClosedAt") as Number).toLong() else null
+                TrafficHistory.Change.Delta(id, (get(event, "UplinkDelta") as Number).toLong(),
+                    (get(event, "DownlinkDelta") as Number).toLong(), closedAt)
+            } else {
+                fun string(field: String) = get(connection, field) as String
+                fun number(field: String) = (get(connection, field) as Number).toLong()
                 val process = get(connection, "ProcessInfo")
                 val packages = process?.let { iterate(invoke(it, "packageNames")).map(Any::toString) }.orEmpty()
-                fun string(field: String) = get(connection, field) as String
+                val uid = process?.let { (get(it, "UserID") as Number).toInt().takeIf { value -> value >= 0 } }
+                val attribution = ruleAttributions[number("RuleOrdinal").toInt() - 1]
+                val blocked = string("OutboundType") == "block"
+                val outbound = string("Outbound")
+                val chain = iterate(invoke(connection, "chain")).map(Any::toString)
+                val path = chain.asReversed().filterNot { attribution?.hidePolicy == true && it == attribution.policy }
+                    .ifEmpty { listOfNotNull(outbound.takeIf(String::isNotBlank)) }
+                val closedAt = number("ClosedAt").takeIf { it > 0 }
                 val record = CoreController.ConnectionRecord(id, packages, string("Destination"), string("Domain"), string("Network"),
-                    string("Rule"), string("Outbound"), iterate(invoke(connection, "chain")).map(Any::toString),
-                    (get(connection, "UplinkTotal") as Number).toLong(), (get(connection, "DownlinkTotal") as Number).toLong(),
-                    type == 2 || (get(connection, "ClosedAt") as Number).toLong() != 0L)
-                CoreController.connection(record)
-                if (type == 0) CoreController.log("${packages.joinToString().ifBlank { "Unknown app" }} → ${record.domain.ifBlank { record.destination }} | ${record.rule.ifBlank { "Unknown rule" }} → ${record.outbound.ifBlank { "Unknown outbound" }}")
-            } else {
-                CoreController.connectionDelta(id, (get(event, "UplinkDelta") as Number).toLong(), (get(event, "DownlinkDelta") as Number).toLong(), type == 2)
+                    attribution?.description ?: string("Rule"), outbound, chain,
+                    number("UplinkTotal"), number("DownlinkTotal"), type == 2 || closedAt != null, number("CreatedAt"), closedAt,
+                    uid, blocked, attribution?.location?.forDisplay(), attribution?.policy?.takeUnless { attribution.hidePolicy }
+                        ?: path.firstOrNull().orEmpty(), path)
+                TrafficHistory.Change.Record(record)
             }
         }
+        CoreController.trafficHistory.apply(session, changes, get(events, "Reset") == true)
     }
+
     @Synchronized fun close() {
         runCatching { logClient?.let { invoke(it, "disconnect") } }; logClient = null
+        trafficSession?.let { CoreController.trafficHistory.end(it) }; trafficSession = null
         runCatching { client?.let { invoke(it, "disconnect") } }; client = null
-        runCatching { server?.let { invoke(it, "closeService") } }
+        val previous = prober
+        prober = null
+        runCatching { previous?.let { invoke(it, "cancel") } }
+        // Await in-flight JNI calls after cancelling their contexts before releasing the outbounds.
+        probeLifetime.write { runCatching { server?.let { invoke(it, "closeService") } } }
         runCatching { server?.let { invoke(it, "close") } }; server = null
         stopMonitor()
     }

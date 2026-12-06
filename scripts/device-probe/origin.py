@@ -2,7 +2,9 @@
 """Loopback-only origin with an append-only receipt ledger for emulator smoke tests."""
 import argparse
 import json
+import socketserver
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -14,6 +16,30 @@ lock = threading.Lock()
 
 class Origin(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    def record_health(self):
+        with lock, (args.output / 'health-receipts.jsonl').open('a') as log:
+            log.write(json.dumps({'method': self.command, 'path': self.path}) + '\n')
+
+    def do_CONNECT(self):
+        self.record_health()
+        self.send_response(407)
+        self.send_header('Proxy-Authenticate', 'Basic realm="smoke"')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def do_HEAD(self):
+        if self.path not in ('/health/ok', '/health/slow'):
+            self.send_error(404)
+            return
+        self.record_health()
+        if self.path == '/health/slow':
+            time.sleep(3)
+        try:
+            self.send_response(204)
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The timeout probe has already cancelled its request.
+
     def do_GET(self):
         if not self.path.startswith('/probe/'):
             self.send_error(404)
@@ -34,5 +60,12 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
 server = ThreadingHTTPServer(('127.0.0.1', 0), Origin)
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        payload, sock = self.request
+        sock.sendto(payload, self.client_address)
+
+udp = socketserver.UDPServer(('127.0.0.1', server.server_port), Echo)
+threading.Thread(target=udp.serve_forever, daemon=True).start()
 (args.output / 'origin-port').write_text(str(server.server_port))
 server.serve_forever()

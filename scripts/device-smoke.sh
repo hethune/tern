@@ -52,7 +52,7 @@ python3 - "$RESULTS" "$RUN_ID" "$SS_PORT" "$SS_PASSWORD" <<'PY'
 from pathlib import Path
 import json, sys
 output, run, port, password = sys.argv[1:]
-hosts = {f'{kind}-{run}.bridge.test': ['127.0.0.1'] for kind in ('allow', 'block')}
+hosts = {f'{kind}-{run}.bridge.test': ['127.0.0.1'] for kind in ('allow', 'block', 'health')}
 config = {
     'log': {'level': 'info', 'timestamp': True},
     'dns': {'servers': [{'type': 'hosts', 'tag': 'controlled-hosts', 'predefined': hosts}], 'final': 'controlled-hosts'},
@@ -61,20 +61,29 @@ config = {
     'route': {'final': 'controlled-direct', 'default_domain_resolver': 'controlled-hosts'}
 }
 Path(output, 'ss-server.json').write_text(json.dumps(config, indent=2))
+http_port = int(Path(output, 'origin-port').read_text())
+health_origin = f'http://health-{run}.bridge.test:{http_port}'
 Path(output, f'smoke-{run}.conf').write_text(f'''[General]
 loglevel = info
 dns-server = 1.1.1.1
+proxy-test-url = {health_origin}/health/ok
 [Proxy]
 Controlled SS = ss, 10.0.2.2, {port}, encrypt-method=chacha20-ietf-poly1305, password={password}
+Slow SS = ss, 10.0.2.2, {port}, encrypt-method=chacha20-ietf-poly1305, password={password}, test-url={health_origin}/health/slow, test-timeout=0.8
+Denied HTTP = http, 10.0.2.2, {http_port}, username=test, password=wrong
 [Proxy Group]
 Selected route = select, DIRECT, Controlled SS
 [Host]
 allow-{run}.bridge.test = 10.0.2.2
 block-{run}.bridge.test = 10.0.2.2
+set-{run}.bridge.test = 10.0.2.2
+[Ruleset Debug entries]
+DOMAIN,set-{run}.bridge.test
 [Rule]
 IP-CIDR,192.0.2.0/24,REJECT
 DOMAIN,allow-{run}.bridge.test,Selected route
 DOMAIN,block-{run}.bridge.test,REJECT
+RULE-SET,Debug entries,REJECT
 FINAL,REJECT
 ''')
 PY
@@ -121,11 +130,16 @@ assert result.get('passed') is True, result.get('failure', 'No passing result')
 assert 'OK (1 test)' in (output / 'instrumentation.txt').read_text(), 'Runner did not complete exactly one successful test'
 receipts = [json.loads(line) for line in (output / 'origin-receipts.jsonl').read_text().splitlines()]
 received = {event['requestId'] for event in receipts}
-for suffix in ('baseline-alpha', 'baseline-beta', 'ss-route', 'app-alpha', 'app-over-domain', 'after-stop'):
+for suffix in ('baseline-alpha', 'baseline-beta', 'ss-route', 'app-alpha', 'app-over-domain', 'mode-direct', 'mode-global', 'after-stop'):
     assert f'{run}-{suffix}' in received, f'No server receipt for {suffix}'
-for suffix in ('domain-reject', 'app-beta'):
+for suffix in ('domain-reject', 'set-reject', 'cidr-reject', 'final-reject', 'app-beta', 'mode-rule-reject'):
     assert f'{run}-{suffix}' not in received, f'Blocked request reached origin: {suffix}'
+health = [json.loads(line) for line in (output / 'health-receipts.jsonl').read_text().splitlines()]
+assert sum(entry['path'] == '/health/ok' for entry in health) >= 2, 'Expected successful initial and manual probes'
+assert any(entry['path'] == '/health/slow' for entry in health), 'Timeout probe did not reach its slow endpoint'
+assert any(entry['method'] == 'CONNECT' for entry in health), 'Rejected HTTP proxy was not tested'
 sslog = (output / 'ss-server.log').read_text()
+assert f'health-{run}.bridge.test' in sslog, 'Health checks did not traverse the selected Shadowsocks outbound'
 assert 'inbound/shadowsocks[ss-smoke]' in sslog and f'allow-{run}.bridge.test' in sslog, 'No real Shadowsocks server traffic observed'
 print(f'PASS: import, real VPN, DNS/domain rules, Shadowsocks, distinct App UIDs, App priority, and stop recovery. Evidence: {output}')
 PY

@@ -117,6 +117,27 @@ class RealAppsTest {
                         listOf(host,r.network,group)
                     }
                     for((route,rs) in routes.entries.sortedByDescending{it.value.sumOf{r->r.download}}.take(35)) report("route ${t.name} ${route.joinToString(" ")} connections=${rs.size} rx=${rs.sumOf{it.download}} tx=${rs.sumOf{it.upload}}")
+                    if (InstrumentationRegistry.getArguments().getString("inspectTraffic") == "true") {
+                        val allowed = when (t.name) {
+                            "Google" -> setOf("google.com")
+                            "YouTube" -> setOf("youtube.com", "googlevideo.com", "googleapis.com")
+                            "X" -> setOf("x.com", "twitter.com")
+                            else -> emptySet()
+                        }
+                        val hit = seen.values.filter { service(it.host) in allowed && it.ruleLocation != null }
+                            .maxByOrNull { it.download } ?: error("No attributed connection for ${t.name}")
+                        report("inspector ${t.name} ${hit.host} rule=${hit.rule} line=${hit.ruleLocation?.line} route=${hit.routePath.joinToString(">")}")
+                        device.executeShellCommand("am start -W -n dev.surgebridge.app/.MainActivity --activity-reorder-to-front")
+                        val nav = device.wait(androidx.test.uiautomator.Until.findObject(By.text("流量")), 5000)
+                        requireNotNull(nav).click()
+                        val filter = requireNotNull(device.wait(androidx.test.uiautomator.Until.findObject(By.clazz("android.widget.EditText")), 5000))
+                        filter.text = hit.host
+                        requireNotNull(device.wait(androidx.test.uiautomator.Until.findObject(By.text(hit.host).clazz("android.widget.TextView")), 5000)).click()
+                        requireNotNull(device.wait(androidx.test.uiautomator.Until.findObject(By.text("连接详情")), 5000))
+                        device.pressBack()
+                        device.findObject(By.text("清除"))?.click()
+                        device.findObject(By.text("策略"))?.click()
+                    }
                     val errs=CoreController.logs.value.filter{it.time>=since}.map{it.message.lowercase(Locale.ROOT)}
                     for(h in listOf("timeout","network unreachable","network is unreachable","connection refused","not supported","no route","tls handshake","dns: exchange failed")) {
                         val count=errs.count{h in it};if(count>0)report("window-error ${t.name} $h count=$count")

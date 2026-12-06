@@ -5,11 +5,19 @@ import android.app.Activity
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
@@ -27,7 +35,10 @@ import dev.surgebridge.core.*
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { MaterialTheme { BridgeApp() } }
+        enableEdgeToEdge()
+        setContent {
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) { BridgeApp() }
+        }
     }
 }
 
@@ -35,8 +46,7 @@ class MainActivity : ComponentActivity() {
 @Composable private fun BridgeApp(vm: BridgeViewModel = viewModel()) {
     val state by vm.screen.collectAsStateWithLifecycle()
     val runtime by vm.runtime.collectAsStateWithLifecycle()
-    val logs by vm.logs.collectAsStateWithLifecycle()
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
     var replacement by remember { mutableStateOf(false) }
     var resourceReference by remember { mutableStateOf("") }
     var resourceDialog by remember { mutableStateOf(false) }
@@ -61,11 +71,12 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-    val tabs = listOf("连接", "配置", "策略", "App", "日志")
+    val tabs = listOf("连接", "配置", "策略", "App", "流量")
+    val icons = listOf(Icons.Default.Home, Icons.Default.Settings, Icons.Default.Share, Icons.Default.Menu, Icons.Default.Search)
     Scaffold(topBar = { TopAppBar(title = { Text("Surge Bridge") }) }, bottomBar = {
         NavigationBar {
             tabs.forEachIndexed { index, text ->
-                NavigationBarItem(selected = tab == index, onClick = { tab = index }, icon = { Text(listOf("●", "≡", "⇄", "▦", "⌕")[index]) }, label = { Text(text) })
+                NavigationBarItem(selected = tab == index, onClick = { tab = index }, icon = { Icon(icons[index], contentDescription = null) }, label = { Text(text) })
             }
         }
     }) { padding ->
@@ -106,7 +117,10 @@ class MainActivity : ComponentActivity() {
                         }, modifier = Modifier.fillMaxWidth()) { Text(if (connected) "断开连接" else "连接") }
                     }
                     item {
-                        InfoCard("分流顺序", "App 单独设置 → 配置规则 → FINAL。未单独设置的 App 跟随配置。")
+                        val mode = if (runtime.status == CoreController.Status.RUNNING) runtime.mode else state.selected?.overrides?.mode ?: RoutingMode.RULE_BASED
+                        val target = if (runtime.status == CoreController.Status.RUNNING) runtime.globalTarget else state.selected?.overrides?.globalTarget
+                        InfoCard("路由模式 · " + mode.displayName, mode.description(target))
+                        if (runtime.reconnectRequired) TextButton(onClick = { vm.retryModeReconnect() }) { Text("重试断开旧连接") }
                     }
                     state.profile?.let { profile ->
                         item { InfoCard("当前配置", "${profile.proxies.size} 个节点 · ${profile.groups.size} 个策略组 · ${profile.rules.size} 条规则") }
@@ -149,15 +163,9 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                2 -> PolicyPage(state, connected, runtime.status, vm)
+                2 -> PolicyPage(state, connected, runtime, vm)
                 3 -> AppsPage(state, connected, vm)
-                4 -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item { Text("运行日志", style = MaterialTheme.typography.titleLarge) }
-                    item { Text("仅显示内核实际提供的信息；日志保留在内存中。", style = MaterialTheme.typography.bodySmall) }
-                    items(logs.reversed()) { log ->
-                        Text("${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.ROOT).format(java.util.Date(log.time))}  ${log.message}", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
+                4 -> TrafficPage(state.apps)
             }
         }
     }
@@ -173,30 +181,54 @@ class MainActivity : ComponentActivity() {
     } }
 }
 
-@Composable private fun PolicyPage(state: ScreenState, connected: Boolean, status: CoreController.Status, vm: BridgeViewModel) {
+@Composable private fun PolicyPage(state: ScreenState, connected: Boolean, runtime: CoreController.CoreState, vm: BridgeViewModel) {
+    val status = runtime.status
     val profile = state.profile
     var credential by remember { mutableStateOf<Proxy?>(null) }
     var input by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item { Text("策略组", style = MaterialTheme.typography.titleLarge) }
-        if (profile == null) item { Text("请先导入配置") }
-        items(profile?.groups.orEmpty()) { group ->
-            ElevatedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp)) {
-                Text(group.name, style = MaterialTheme.typography.titleMedium)
-                Text(group.type, style = MaterialTheme.typography.labelMedium)
-                if (group.type == "select") PolicyPicker(
-                    state.selected?.overrides?.selections?.get(group.name) ?: group.members.firstOrNull().orEmpty(), group.members,
-                    !state.busy && status !in listOf(CoreController.Status.STARTING, CoreController.Status.STOPPING)
-                ) { vm.selectGroup(group.name, it) }
-                else Text("自动选择 · ${group.members.joinToString(" / ")}")
-            } }
-        }
-        item { Text("代理节点", style = MaterialTheme.typography.titleLarge) }
-        items(profile?.proxies.orEmpty()) { proxy ->
-            ListItem(headlineContent = { Text(proxy.name) }, supportingContent = { Text("${proxy.protocol} · ${proxy.server}:${proxy.port}") }, trailingContent = {
-                TextButton(enabled = !connected && !state.busy, onClick = { credential = proxy; input = ""; username = "" }) { Text("凭据") }
-            })
+    val health by CoreController.proxyHealth.collectAsStateWithLifecycle()
+    TrackPolicyVisibility()
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val columns = (maxWidth / 164.dp).toInt().coerceIn(1, 6)
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item { PolicyModeSwitch(state, runtime, vm) }
+            if (profile == null) item { Text("请先导入配置") }
+            if (!profile?.proxies.isNullOrEmpty()) {
+                item {
+                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Text("代理节点", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                        TextButton(enabled = status == CoreController.Status.RUNNING, onClick = { CoreController.retestProxy() }) { Text("测试全部") }
+                    }
+                    if (status != CoreController.Status.RUNNING) Text("连接 VPN 后可测试节点", style = MaterialTheme.typography.bodySmall)
+                }
+                items(profile!!.proxies.chunked(columns)) { row ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        row.forEach { node ->
+                            key(node.name) {
+                                Box(Modifier.weight(1f)) {
+                                    ProxyHealthCard(node, health[node.name], status == CoreController.Status.RUNNING, !connected && !state.busy) {
+                                        credential = node; input = ""; username = ""
+                                    }
+                                }
+                            }
+                        }
+                        repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+            }
+            if (!profile?.groups.isNullOrEmpty()) item { Text("策略组", style = MaterialTheme.typography.titleLarge) }
+            items(profile?.groups.orEmpty()) { group ->
+                ElevatedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp)) {
+                    Text(group.name, style = MaterialTheme.typography.titleMedium)
+                    Text(group.type, style = MaterialTheme.typography.labelMedium)
+                    if (group.type == "select") PolicyPicker(
+                        state.selected?.overrides?.selections?.get(group.name) ?: group.members.firstOrNull().orEmpty(), group.members,
+                        !state.busy && status !in listOf(CoreController.Status.STARTING, CoreController.Status.STOPPING)
+                    ) { vm.selectGroup(group.name, it) }
+                    else Text("自动选择 · ${group.members.joinToString(" / ")}")
+                } }
+            }
         }
     }
     credential?.let { proxy ->
@@ -223,7 +255,7 @@ class MainActivity : ComponentActivity() {
     val processes = profile?.rules.orEmpty().filter { it.condition.type == "PROCESS-NAME" }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { Text("App 分流", style = MaterialTheme.typography.titleLarge) }
-        item { Text("独立设置覆盖所有配置规则，包括域名阻断。共享 UID 的应用会一起设置。") }
+        item { Text("规则分流模式下，App 设置优先于配置规则。共享 UID 的应用会一起设置。") }
         if (connected) item { Text("断开 VPN 后可修改 App 规则。") }
         if (processes.isNotEmpty()) item {
             var expanded by remember { mutableStateOf(false) }

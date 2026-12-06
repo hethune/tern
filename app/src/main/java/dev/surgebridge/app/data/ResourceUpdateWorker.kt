@@ -18,7 +18,8 @@ class ResourceUpdateWorker(context: Context, parameters: WorkerParameters) : Cor
                 if (remote.isEmpty() || remote.values.all { System.currentTimeMillis() - it.fetchedAt < interval * 1000 }) return@forEach
                 val repository = ResourceRepository(current.resources, refresh = true)
                 val expanded = ProfileExpander().expand(parsed, repository)
-                if (repository.failures.isEmpty() && !expanded.hasErrors && ProfileCompiler().compile(expanded.profile, current.overrides).canActivate) {
+                val overrides = current.overrides.withAvailableTargets(expanded.profile.globalProxyTargets())
+                if (repository.failures.isEmpty() && !expanded.hasErrors && ProfileCompiler().compile(expanded.profile, overrides).canActivate) {
                     store.compareAndSave(current, current.copy(resources = repository.cache.toMap(), updatedAt = System.currentTimeMillis()))
                 }
             }

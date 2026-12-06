@@ -27,6 +27,8 @@ printf '%s  %s\n' "$source_sha" "$archive" | shasum -a 256 -c -
 tar -xzf "$archive" -C "$SOURCE_DIR" --strip-components=1
 patch -d "$SOURCE_DIR" -p1 < "$ROOT/scripts/direct-dns.patch"
 patch -d "$SOURCE_DIR" -p1 < "$ROOT/scripts/proxy-destination.patch"
+patch -d "$SOURCE_DIR" -p1 < "$ROOT/scripts/traffic-events.patch"
+patch -d "$SOURCE_DIR" -p1 < "$ROOT/scripts/routing-mode.patch"
 # Only the managed checkout is patched. The extension is required by the Android ABI check.
 python3 - "$SOURCE_DIR" <<'PY'
 from pathlib import Path
@@ -52,10 +54,25 @@ import (
     "github.com/sagernet/sing-box/common/urltest"
 )
 
-// BridgeURLTest probes an actual selected outbound, never the application's default route.
-// The Kotlin layer owns group priority, validity intervals, and network invalidation.
-func (s *CommandServer) BridgeURLTest(tag string, link string, timeoutMS int64) (int64, error) {
-    instance := s.StartedService.Instance()
+// BridgeProber scopes outstanding tests to a physical network and service lifetime.
+type BridgeProber struct {
+    server *CommandServer
+    ctx context.Context
+    cancel context.CancelFunc
+}
+
+func (s *CommandServer) NewBridgeProber() *BridgeProber {
+    ctx, cancel := context.WithCancel(s.ctx)
+    return &BridgeProber{server: s, ctx: ctx, cancel: cancel}
+}
+
+func (p *BridgeProber) Cancel() { p.cancel() }
+
+func (p *BridgeProber) URLTest(tag string, link string, timeoutMS int64) (int64, error) {
+    if err := p.ctx.Err(); err != nil {
+        return 0, err
+    }
+    instance := p.server.StartedService.Instance()
     if instance == nil || instance.Box() == nil {
         return 0, errors.New("proxy service is not running")
     }
@@ -66,10 +83,16 @@ func (s *CommandServer) BridgeURLTest(tag string, link string, timeoutMS int64) 
     if timeoutMS <= 0 || timeoutMS > 60000 {
         return 0, errors.New("invalid probe timeout")
     }
-    ctx, cancel := context.WithTimeout(s.ctx, time.Duration(timeoutMS)*time.Millisecond)
+    ctx, cancel := context.WithTimeout(p.ctx, time.Duration(timeoutMS)*time.Millisecond)
     defer cancel()
     latency, err := urltest.URLTest(ctx, link, outbound)
     return int64(latency), err
+}
+
+func (s *CommandServer) BridgeURLTest(tag string, link string, timeoutMS int64) (int64, error) {
+    prober := s.NewBridgeProber()
+    defer prober.Cancel()
+    return prober.URLTest(tag, link, timeoutMS)
 }
 GO
 cd "$SOURCE_DIR"
@@ -91,5 +114,5 @@ mkdir -p "$GOPATH/pkg/gomobile"
 python3 "$ROOT/scripts/verify-libbox.py" "$BUILD_DIR/libbox.aar"
 go mod verify
 mv "$BUILD_DIR/libbox.aar" "$ROOT/app/libs/libbox.aar"
-{ printf 'sing-box %s archive SHA-256 %s\n' "$VERSION" "$source_sha"; go version; printf 'gomobile %s\n' "$GOMOBILE_VERSION"; shasum -a 256 "$ROOT/scripts/direct-dns.patch" "$ROOT/scripts/proxy-destination.patch" "$ROOT/scripts/build-libbox.sh"; shasum -a 256 "$ROOT/app/libs/libbox.aar"; } > "$ROOT/app/libs/libbox.build-info.txt"
+{ printf 'sing-box %s archive SHA-256 %s\n' "$VERSION" "$source_sha"; go version; printf 'gomobile %s\n' "$GOMOBILE_VERSION"; shasum -a 256 "$ROOT/scripts/direct-dns.patch" "$ROOT/scripts/proxy-destination.patch" "$ROOT/scripts/traffic-events.patch" "$ROOT/scripts/routing-mode.patch" "$ROOT/scripts/build-libbox.sh"; shasum -a 256 "$ROOT/app/libs/libbox.aar"; } > "$ROOT/app/libs/libbox.build-info.txt"
 echo "Built $ROOT/app/libs/libbox.aar"

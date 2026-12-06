@@ -27,6 +27,8 @@ data class ScreenState(
     val diagnostics: List<Diagnostic> = emptyList(),
     val candidateDiagnostics: List<Diagnostic> = emptyList(),
     val compiled: String? = null,
+    val ruleAttributions: Map<Int, RuleAttribution> = emptyMap(),
+    val globalTargets: List<String> = emptyList(),
     val apps: List<InstalledApp> = emptyList(),
     val busy: Boolean = false,
     val message: String = ""
@@ -66,7 +68,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                     it.flags and ApplicationInfo.FLAG_SYSTEM != 0)
             }.sortedBy { it.label.lowercase() }
             mutable.value = mutable.value.copy(profiles = all, apps = installed)
-            all.firstOrNull()?.let { load(it) }
+            (all.firstOrNull { it.id == CoreController.activeProfileId } ?: all.firstOrNull())?.let { load(it) }
         }
     }
 
@@ -127,17 +129,43 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         }
         load(current.copy(overrides = current.overrides.copy(selections = current.overrides.selections + (group to member))), persist = true)
     }
+    fun setRoutingMode(mode: RoutingMode, target: String? = null) = work {
+        val state = mutable.value
+        val record = state.selected ?: return@work
+        val status = runtime.value.status
+        check(status != CoreController.Status.STARTING && status != CoreController.Status.STOPPING)
+        val selectedTarget = target ?: record.overrides.globalTarget
+        if (mode == RoutingMode.GLOBAL && selectedTarget !in state.globalTargets) {
+            mutable.value = state.copy(message = "请选择可用的代理节点或仅含代理的策略组。")
+            return@work
+        }
+        if (status == CoreController.Status.RUNNING) {
+            check(CoreController.activeProfileId == record.id)
+            CoreController.changeMode(mode, selectedTarget)
+        }
+        // Preserve newer resource snapshots written by the background updater.
+        val saved = store.saveRouting(record.id, mode, selectedTarget)
+        if (status == CoreController.Status.RUNNING) {
+            // A running VPN keeps its imported revision until reconnect.
+            mutable.value = state.copy(selected = record.copy(overrides = saved.overrides), profiles = store.list())
+        } else load(saved)
+    }
+    fun retryModeReconnect() = work {
+        if (runtime.value.reconnectRequired) CoreController.closeConnections().getOrThrow()
+    }
     fun connect() = work {
         // Include successfully validated background resource updates on the next connection.
         mutable.value.selected?.let { load(store.read(it.id)) }
         val s = mutable.value
         val text = s.compiled ?: error("配置尚未通过兼容检查")
-        val config = prepareGeoip(text)
+        val selected = requireNotNull(s.selected)
+        val config = prepareGeoip(text, selected.id)
         CoreController.checkConfig(app, config).onFailure { error ->
             mutable.value = mutable.value.copy(message = "内核配置检查失败：" + error.message.orEmpty())
             return@work
         }
-        CoreController.start(app, config, s.selected!!.name, s.profile)
+        CoreController.start(app, config, selected.name, s.profile, mode = selected.overrides.mode,
+            globalTarget = selected.overrides.globalTarget, ruleAttributions = s.ruleAttributions, profileId = selected.id)
     }
     fun disconnect() { CoreController.stop(app) }
     fun closeConnections() = work { CoreController.closeConnections().getOrThrow() }
@@ -149,24 +177,31 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     private fun load(record: SavedProfile, refresh: Boolean = false, persist: Boolean = false, rejectErrors: Boolean = false) {
         val resources = ResourceRepository(record.resources, refresh)
         val parsed = ProfileExpander().expand(ProfileParser().parse(record.text, record.name), resources)
-        val compiled = if (!parsed.hasErrors) ProfileCompiler().compile(parsed.profile, record.overrides) else CompileResult(null, emptyList())
+        val targets = parsed.profile.globalProxyTargets()
+        val overrides = if (parsed.hasErrors) record.overrides else record.overrides.withAvailableTargets(targets)
+        val corrected = overrides != record.overrides
+        val compiled = if (!parsed.hasErrors) ProfileCompiler().compile(parsed.profile, overrides) else CompileResult(null, emptyList())
         val diagnostic = (parsed.diagnostics + compiled.diagnostics).distinct()
         // A failed resource refresh must not replace the last complete resource snapshot.
         if ((refresh || rejectErrors) && (diagnostic.any { it.severity == Severity.ERROR } || resources.failures.isNotEmpty())) {
             mutable.value = mutable.value.copy(message = "更新未通过检查，保留旧配置和缓存。", candidateDiagnostics = diagnostic)
             return
         }
-        val saved = record.copy(resources = resources.cache.toMap(), updatedAt = if (persist) System.currentTimeMillis() else record.updatedAt)
-        if (persist) store.save(saved)
+        val saved = record.copy(resources = resources.cache.toMap(), overrides = overrides,
+            updatedAt = if (persist) System.currentTimeMillis() else record.updatedAt)
+        if (persist || corrected) store.save(saved)
         mutable.value = mutable.value.copy(
-            profiles = if (persist) store.list() else mutable.value.profiles,
+            profiles = if (persist || corrected) store.list() else mutable.value.profiles,
             selected = saved, profile = parsed.profile, diagnostics = diagnostic, candidateDiagnostics = emptyList(),
+            ruleAttributions = compiled.ruleAttributions,
             compiled = if (diagnostic.none { it.severity == Severity.ERROR }) compiled.json else null,
-            message = resources.failures.distinct().joinToString("；")
+            globalTargets = targets,
+            message = (resources.failures + listOfNotNull(if (corrected) "原全局代理已从配置移除，已恢复规则模式。" else null)).distinct().joinToString("；")
         )
     }
-    private fun prepareGeoip(config: String): String {
+    private fun prepareGeoip(config: String, profileId: String): String {
         val root = JsonParser.parseString(config).asJsonObject
+        root.getAsJsonObject("experimental").getAsJsonObject("cache_file").addProperty("cache_id", "surgebridge-profile/$profileId")
         root.getAsJsonObject("route")?.getAsJsonArray("rule_set")?.forEach { entry ->
             val obj = entry.asJsonObject
             if (obj.get("type")?.asString == "local") {

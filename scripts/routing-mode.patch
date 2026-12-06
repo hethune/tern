@@ -1,0 +1,68 @@
+--- a/experimental/cachefile/cache.go
++++ b/experimental/cachefile/cache.go
+@@ -325,7 +325,16 @@
+ 	return c.storeFakeIP
+ }
+ 
++// The Android profile is the source of truth for mode and group selections.
++// DNS, FakeIP and rule-set caches retain their normal lifecycle.
++func (c *CacheFile) appOwnsRoutingState() bool {
++	return strings.HasPrefix(c.cacheIDText, "surgebridge-profile/")
++}
++
+ func (c *CacheFile) LoadMode() string {
++	if c.appOwnsRoutingState() {
++		return ""
++	}
+ 	var mode string
+ 	c.view(func(t *bbolt.Tx) error {
+ 		bucket := t.Bucket(bucketMode)
+@@ -345,6 +354,9 @@
+ }
+ 
+ func (c *CacheFile) StoreMode(mode string) error {
++	if c.appOwnsRoutingState() {
++		return nil
++	}
+ 	return c.batch(func(t *bbolt.Tx) error {
+ 		bucket, err := t.CreateBucketIfNotExists(bucketMode)
+ 		if err != nil {
+@@ -381,6 +393,9 @@
+ }
+ 
+ func (c *CacheFile) LoadSelected(group string) string {
++	if c.appOwnsRoutingState() {
++		return ""
++	}
+ 	var selected string
+ 	c.view(func(t *bbolt.Tx) error {
+ 		bucket := c.bucket(t, bucketSelected)
+@@ -397,6 +412,9 @@
+ }
+ 
+ func (c *CacheFile) StoreSelected(group, selected string) error {
++	if c.appOwnsRoutingState() {
++		return nil
++	}
+ 	return c.batch(func(t *bbolt.Tx) error {
+ 		bucket, err := c.createBucket(t, bucketSelected)
+ 		if err != nil {
+--- a/experimental/libbox/command_server.go
++++ b/experimental/libbox/command_server.go
+@@ -36,6 +36,16 @@
+ 	oomRecorder       *oomkiller.Recorder
+ 	grpcServer        *grpc.Server
+ 	listener          net.Listener
++}
++
++// BridgeRoutingMode reads back the running engine after a mode change. SetClashMode
++// accepts unknown values without error, so its return code alone is insufficient.
++func (s *CommandServer) BridgeRoutingMode() (string, error) {
++	status, err := s.GetClashModeStatus(s.ctx, nil)
++	if err != nil {
++		return "", err
++	}
++	return status.CurrentMode, nil
+ }
+ 
+ type CommandServerHandler interface {

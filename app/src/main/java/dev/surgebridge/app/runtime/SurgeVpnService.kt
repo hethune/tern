@@ -9,6 +9,9 @@ import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import dev.surgebridge.core.GroupProbeController
+import dev.surgebridge.core.RoutingMode
+import dev.surgebridge.core.globalProxyTargets
+import dev.surgebridge.core.globalSelectorTag
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -26,6 +29,7 @@ class SurgeVpnService : VpnService() {
     internal var tunDescriptor: ParcelFileDescriptor? = null
     private var current: CoreController.StartRequest? = null
     private var probeJob: Job? = null
+    @Volatile private var probes: ProxyProbeSession? = null
     @Volatile private var networkGeneration = 0L
     @Volatile private var destroyed = false
 
@@ -56,22 +60,25 @@ class SurgeVpnService : VpnService() {
     }
     private fun activate(request: CoreController.StartRequest) {
         val previous = current
+        val previousRouting = CoreController.state.value
         var replacing = false
         try {
             check(!destroyed) { "Service has stopped" }
             check(prepare(this) == null) { "VPN permission is required" }
             ReflectiveLibboxBackend.checkConfig(this, request.config)
             replacing = true
-            probeJob?.cancel()
+            stopProbes()
             backend?.close()
             backend = null
             closeTun()
-            val next = ReflectiveLibboxBackend(this)
+            val next = ReflectiveLibboxBackend(this, ruleAttributions = request.ruleAttributions)
             backend = next
             next.start(request.config)
+            check(next.confirmedMode() == request.mode) { "Unexpected initial routing mode" }
             check(!destroyed) { "Service stopped during activation" }
             current = request
-            CoreController.publish(CoreController.Status.RUNNING, request.name)
+            CoreController.activeProfileId = request.profileId
+            CoreController.publish(CoreController.Status.RUNNING, request.name, mode = request.mode, globalTarget = request.globalTarget)
             getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(request.name))
             startProbes(request)
         } catch (error: Exception) {
@@ -84,11 +91,17 @@ class SurgeVpnService : VpnService() {
             closeTun()
             if (previous != null && previous !== request && !destroyed) {
                 try {
-                    val restored = ReflectiveLibboxBackend(this)
+                    val restored = ReflectiveLibboxBackend(this, ruleAttributions = previous.ruleAttributions)
                     backend = restored
                     restored.start(previous.config)
                     current = previous
-                    CoreController.publish(CoreController.Status.RUNNING, previous.name, "Configuration activation failed; previous configuration restored.")
+                    CoreController.activeProfileId = previous.profileId
+                    if (previousRouting.mode == RoutingMode.GLOBAL) {
+                        restored.select(requireNotNull(previous.profile).globalSelectorTag(), requireNotNull(previousRouting.globalTarget))
+                    }
+                    restored.setRoutingMode(previousRouting.mode)
+                    CoreController.publish(CoreController.Status.RUNNING, previous.name, "Configuration activation failed; previous configuration restored.",
+                        previousRouting.mode, previousRouting.globalTarget)
                     startProbes(previous)
                     return
                 } catch (_: Exception) { backend?.close(); backend = null; closeTun() }
@@ -99,12 +112,35 @@ class SurgeVpnService : VpnService() {
             stopSelf()
         }
     }
-    internal fun networkChanged() { networkGeneration++ }
+    internal fun networkChanged() {
+        scope.launch {
+            mutation.withLock {
+                networkGeneration++
+                backend?.resetProbeNetwork()
+                probes?.invalidate()
+            }
+        }
+    }
+    internal fun retestProxy(name: String?) { probes?.retest(name) }
+
+    private fun stopProbes() {
+        probeJob?.cancel()
+        probeJob = null
+        probes?.close()
+        probes = null
+        CoreController.clearProxyHealth(this)
+    }
+
     private fun startProbes(request: CoreController.StartRequest) {
         val profile = request.profile ?: return
+        val native = backend ?: return
+        val tests = ProxyProbeSession(profile, scope, CoreController.policyVisible, native::probe, { results ->
+            CoreController.reportProxyHealth(this, results)
+        })
+        probes = tests
+        tests.start()
         val groups = profile.groups.filter { it.type == "fallback" || it.type == "url-test" }
         if (groups.isEmpty()) return
-        val native = backend ?: return
         probeJob = scope.launch {
             val due = mutableMapOf<String, Long>()
             val selected = groups.associate { it.name to it.members.first() }.toMutableMap()
@@ -114,24 +150,20 @@ class SurgeVpnService : VpnService() {
                 val now = android.os.SystemClock.elapsedRealtime()
                 for (group in groups) {
                     if (now < (due[group.name] ?: 0L)) continue
-                    val results = mutableMapOf<String, Long?>()
-                    for (member in group.members) {
-                        ensureActive()
-                        val policy = profile.proxies.firstOrNull { it.name == member }
-                        val timeout = (policy?.options?.get("test-timeout")?.toDoubleOrNull() ?: profile.general["test-timeout"]?.toDoubleOrNull() ?: 5.0).times(1000).toLong()
-                        val url = policy?.options?.get("test-url") ?: profile.general[if (member == "DIRECT") "internet-test-url" else "proxy-test-url"] ?: "https://www.gstatic.com/generate_204"
-                        results[member] = runCatching { native.probe(member, url, timeout) }.getOrNull()
-                    }
+                    val intervalMs = ((group.options["interval"]?.toDoubleOrNull() ?: 600.0) * 1000).toLong().coerceAtLeast(1)
+                    // Start together so dashboard and group checks share pending work and the same three slots.
+                    val batch = group.members.associateWith { tests.test(it, minOf(intervalMs, 1_000L)) }
+                    val results = batch.mapValues { (_, task) -> task.await().latencyMs }
                     ensureActive()
                     val chosen = GroupProbeController.choose(group, results, selected[group.name])
                     mutation.withLock {
-                        if (current === request && backend === native) {
+                        if (current === request && backend === native && networkGeneration == generation) {
                             runCatching { native.select(group.name, chosen) }
                                 .onSuccess { selected[group.name] = chosen; CoreController.log("${group.type} ${group.name}: $chosen") }
                                 .onFailure { CoreController.log("Automatic group selection failed; previous selection retained.") }
                         }
                     }
-                    due[group.name] = android.os.SystemClock.elapsedRealtime() + ((group.options["interval"]?.toDoubleOrNull() ?: 600.0) * 1000).toLong().coerceAtLeast(1)
+                    due[group.name] = android.os.SystemClock.elapsedRealtime() + intervalMs
                 }
                 val untilNext = due.values.fold(1000L) { wait, deadline -> minOf(wait, deadline - android.os.SystemClock.elapsedRealtime()) }
                 delay(untilNext.coerceAtLeast(1))
@@ -142,7 +174,30 @@ class SurgeVpnService : VpnService() {
         check(current?.profile?.groups?.firstOrNull { it.name == group }?.let { member in it.members } != false) { "Member is not part of group" }
         (backend ?: error("VPN is not running")).select(group, member)
     }
-    suspend fun closeConnections() = mutation.withLock { (backend ?: error("VPN is not running")).closeConnections() }
+    suspend fun setRoutingMode(mode: RoutingMode, target: String?) = mutation.withLock {
+        val native = backend ?: error("VPN is not running")
+        val profile = current?.profile ?: error("Profile unavailable")
+        val old = CoreController.state.value
+        check(old.status == CoreController.Status.RUNNING)
+        if (mode == old.mode && target == old.globalTarget) return@withLock
+        if (mode == RoutingMode.GLOBAL) {
+            require(target != null && target in profile.globalProxyTargets()) { "Select an available proxy" }
+            native.select(profile.globalSelectorTag(), target)
+        }
+        native.setRoutingMode(mode)
+        // Publish the observed result even if closing an existing flow subsequently fails.
+        CoreController.routingConfirmed(mode, target)
+        try {
+            native.closeConnections()
+        } catch (_: Exception) {
+            CoreController.routingConfirmed(mode, target, reconnectRequired = true)
+        }
+    }
+    suspend fun closeConnections() = mutation.withLock {
+        (backend ?: error("VPN is not running")).closeConnections()
+        val state = CoreController.state.value
+        if (state.reconnectRequired) CoreController.routingConfirmed(state.mode, state.globalTarget)
+    }
     fun requestStop(preserveError: Boolean = false) {
         scope.launch { mutation.withLock {
             if (!preserveError) CoreController.publish(CoreController.Status.STOPPING)
@@ -152,7 +207,7 @@ class SurgeVpnService : VpnService() {
         } }
     }
     private fun cleanup() {
-        probeJob?.cancel(); probeJob = null
+        stopProbes()
         backend?.close(); backend = null
         closeTun(); current = null
     }
@@ -161,7 +216,10 @@ class SurgeVpnService : VpnService() {
     override fun onDestroy() {
         destroyed = true
         scope.cancel()
-        if (CoreController.activeService === this) CoreController.activeService = null
+        if (CoreController.activeService === this) {
+            CoreController.activeService = null
+            CoreController.activeProfileId = null
+        }
         // Android may destroy a service while a native probe is in progress. Do not
         // wait for its bounded socket timeout on the Android main thread.
         val preserveError = CoreController.state.value.status == CoreController.Status.ERROR

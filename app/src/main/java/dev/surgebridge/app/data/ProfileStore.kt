@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import com.google.gson.Gson
 import dev.surgebridge.core.RuntimeOverrides
+import dev.surgebridge.core.RoutingMode
 import java.io.File
 import java.security.KeyStore
 import java.util.UUID
@@ -54,6 +55,11 @@ class ProfileStore(context: Context) {
         val file = AtomicFile(path(profile.id))
         val stream = file.startWrite()
         try { stream.write(bytes); file.finishWrite(stream) } catch (e: Exception) { file.failWrite(stream); throw e }
+    }
+    fun saveRouting(id: String, mode: RoutingMode, target: String?): SavedProfile = synchronized(lock) {
+        val current = read(id)
+        current.copy(overrides = current.overrides.copy(mode = mode, globalTarget = target),
+            updatedAt = System.currentTimeMillis()).also(::save)
     }
     fun compareAndSave(expected: SavedProfile, replacement: SavedProfile): Boolean = synchronized(lock) {
         if (read(expected.id) != expected) false else { save(replacement); true }

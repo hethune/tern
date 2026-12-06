@@ -1,12 +1,12 @@
 # 验证记录
 
-构建与模拟器验证日期为 2026-11-23，真机验证日期为 2026-12-06。Android 工具链为 JDK 17、Gradle 8.9、SDK 35、Build Tools 35.0.0 和 NDK 28.0.13004108。构建内核使用 Go 1.27.4、sing-box 1.14.4 和 SagerNet gomobile 0.1.12。
+最近一次构建与模拟器验证日期为 2026-12-06。Android 工具链为 JDK 17、Gradle 8.9、SDK 35、Build Tools 35.0.0 和 NDK 28.0.13004108。构建内核使用 Go 1.27.4、sing-box 1.14.4 和 SagerNet gomobile 0.1.12。
 
 ## 构建与打包
 
-交付文件为 `app/build/outputs/apk/debug/app-debug.apk`，SHA-256 为 `b7da57c1712c587af1f68ffb0886e87a0b010e8edec5f02caf8bbac256ce1c5e`。
+交付文件为 `app/build/outputs/apk/debug/app-debug.apk`，SHA-256 为 `8279017480b50b95717665b3670ceee8dff008edd2a5f95539be58b163071e8e`。
 
-- 通过固定版本 Gradle 运行 53 项核心 JVM 测试。Android 主 APK、仪器测试 APK 和两个不同应用 ID 的网络探针均已构建。
+- 通过固定版本 Gradle 运行 57 项核心 JVM 测试和 5 项 Android 模块单元测试，全部通过。Android 主 APK、仪器测试 APK 和两个不同应用 ID 的网络探针均已构建。
 - Android Lint 完成，0 个错误。当前的 10 个提示为固定依赖有新版本可用。
 - 调试 APK 通过 apksigner v2 签名及 16 KB ZIP 对齐检查。核验了 arm64-v8a 与 x86_64 的 libbox ELF 架构、16 KB 段对齐和 Java 桥接签名。
 - 从 APK 内逐个读取 238 份 GeoIP 规则集，SHA-256 均与锁文件相符。APK 未包含用户的示例配置。
@@ -48,6 +48,14 @@ Android 15（API 35）arm64-v8a 模拟器上的仪器测试通过。客户端从
 修复覆盖 TCP 和 UDP 代理转发。模拟器回归用例在域名规则之前加入需要解析域名的 IP 规则，核验 Shadowsocks 服务端实际收到原始域名，并验证直连、App 分流与 VPN 断开后的行为。见[回归记录](../.build/device-smoke/dd2888b641184753/result.json)。
 
 装回 Pixel 并使用原配置复测，Chrome 禁用缓存后取得了 Google 搜索结果，含 7 个指向 Android 开发者官网的链接。X 原生应用打开了公开账号页面，API 连接命中配置中的社交策略组，图片和视频域名命中主线路。YouTube 的 API 和视频 CDN 均通过主线路收到数据，但未观察到测试视频的播放进度持续增加。此项仅确认路由与回包。
+
+## 策略与流量面板验收（2026-12-06）
+
+在 API 35 模拟器上从文件选择器导入测试配置，连接真实的 Shadowsocks 与回环源站。代理卡片分别显示了可达及延迟、超时、认证失败，单节点重测收到独立的服务端回执。流量面板展示了允许与阻断记录，源文件行号与测试配置中的域名、规则集、CIDR 和 FINAL 一致。还验证了两个应用不同的分流结果。界面测试从底部导航进入，操作了主机筛选、连接详情与运行日志。
+
+分别切换直连、全局代理与规则分流时，通过源站回执、实际出口与原生连接记录交叉核对。测试在切换时保持一个 TCP 和一个 UDP 流，确认两个旧流都关闭，恢复规则模式后原有 App 阻断再次生效。[设备断言](../.build/device-smoke/2abe50c512874287/result.json) · [策略面板](../.build/device-smoke/2abe50c512874287/policy.png) · [流量面板](../.build/device-smoke/2abe50c512874287/traffic.png)
+
+同日将上述 APK 覆盖安装到 Pixel 9 Pro，手机上安装包的 SHA-256 与构建产物一致。在原配置的规则分流模式下，真机通过了三个应用的流量详情检查。Chrome 的新搜索返回 7 个指向 Android 开发者官网的链接。X 打开了公开账号页面，API 与媒体流量各走原配置指定的出口。YouTube API 与视频 CDN 收到数据，但独立打开较长的公开视频后仍出现加载等待，未确认播放。手机上 16 张节点卡片本轮显示 13 个可达、2 个超时、1 个失败。测试后恢复了原配置的 VPN 连接。
 
 ## 覆盖范围
 

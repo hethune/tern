@@ -11,6 +11,8 @@ import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import dev.surgebridge.app.runtime.CoreController
+import dev.surgebridge.core.RoutingMode
+import dev.surgebridge.app.runtime.ProbeStatus
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -18,6 +20,11 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketException
 
 /** Real VPN/network integration. Run only via scripts/device-smoke.sh on a disposable emulator. */
 @RunWith(AndroidJUnit4::class)
@@ -90,10 +97,37 @@ class DeviceSmokeTest {
                 }
                 awaitConnected()
                 checks.put(JSONObject().put("check", "native_vpn_start").put("passed", true))
+                verifyProxyHealth(model, checks)
 
                 probe(runId, "baseline-alpha", alpha, "http://$allow:$httpPort/probe/$runId", true, checks)
                 probe(runId, "baseline-beta", beta, "http://$allow:$httpPort/probe/$runId", true, checks)
                 probe(runId, "domain-reject", alpha, "http://$block:$httpPort/probe/$runId", false, checks)
+                val source = model.screen.value.selected!!
+                fun assertHit(pkg: String, host: String, rule: String, policy: String, exit: String, blocked: Boolean,
+                              sourceLine: String? = null) {
+                    val line = sourceLine?.let { text ->
+                        source.text.lineSequence().indexOfFirst { it.trim() == text }.also { check(it >= 0) } + 1
+                    }
+                    waitUntil("traffic record $host ($rule, $exit)") {
+                        CoreController.connections.value.any { rec ->
+                            pkg in rec.packages && rec.uid == (if (pkg == alpha) alphaUid else betaUid) &&
+                                rec.host == host && rec.port == httpPort && rec.rule == rule && rec.policy == policy &&
+                                rec.routePath.lastOrNull() == exit && rec.blocked == blocked &&
+                                (line == null || rec.ruleLocation?.let { it.source == source.name && it.line == line } == true)
+                        }
+                    }
+                }
+                assertHit(alpha, allow, "DOMAIN,$allow", "Selected route", "DIRECT", false, "DOMAIN,$allow,Selected route")
+                assertHit(alpha, block, "DOMAIN,$block", "REJECT", "REJECT", true, "DOMAIN,$block,REJECT")
+                val setHost = "set-$runId.bridge.test"
+                probe(runId, "set-reject", alpha, "http://$setHost:$httpPort/probe/$runId", false, checks)
+                assertHit(alpha, setHost, "DOMAIN,$setHost", "REJECT", "REJECT", true, "DOMAIN,$setHost")
+                probe(runId, "cidr-reject", alpha, "http://192.0.2.1:$httpPort/probe/$runId", false, checks)
+                assertHit(alpha, "192.0.2.1", "IP-CIDR,192.0.2.0/24", "REJECT", "REJECT", true, "IP-CIDR,192.0.2.0/24,REJECT")
+                probe(runId, "final-reject", alpha, "http://198.51.100.10:$httpPort/probe/$runId", false, checks)
+                assertHit(alpha, "198.51.100.10", "FINAL", "REJECT", "REJECT", true, "FINAL,REJECT")
+                checks.put(JSONObject().put("check", "traffic_domain_set_cidr_final").put("passed", true))
+
 
                 runBlocking { model.selectGroup("Selected route", "Controlled SS").join() }
                 assertEquals("Controlled SS", model.screen.value.selected!!.overrides.selections["Selected route"])
@@ -101,7 +135,11 @@ class DeviceSmokeTest {
                 waitUntil("Shadowsocks connection attribution") {
                     CoreController.connections.value.any { beta in it.packages && (it.outbound == "Controlled SS" || "Controlled SS" in it.chain) }
                 }
+                assertHit(beta, allow, "DOMAIN,$allow", "Selected route", "Controlled SS", false, "DOMAIN,$allow,Selected route")
                 checks.put(JSONObject().put("check", "ss_connection_attribution").put("passed", true))
+                foregroundApp()
+                inspectDashboardAndTraffic(device, app, allow)
+                checks.put(JSONObject().put("check", "dashboard_and_traffic_ui").put("passed", true))
 
                 model.disconnect()
                 awaitStopped()
@@ -117,7 +155,10 @@ class DeviceSmokeTest {
                 probe(runId, "app-alpha", alpha, "http://$allow:$httpPort/probe/$runId", true, checks)
                 probe(runId, "app-beta", beta, "http://$allow:$httpPort/probe/$runId", false, checks)
                 probe(runId, "app-over-domain", alpha, "http://$block:$httpPort/probe/$runId", true, checks)
+                assertHit(alpha, block, "App · $alpha", "Controlled SS", "Controlled SS", false)
+                assertHit(beta, allow, "App · $beta", "REJECT", "REJECT", true)
                 checks.put(JSONObject().put("check", "distinct_app_policies").put("alphaUid", alphaUid).put("betaUid", betaUid).put("passed", true))
+                verifyModeSwitches(model, runId, block, httpPort, checks)
 
                 model.disconnect()
                 awaitStopped()
@@ -137,6 +178,77 @@ class DeviceSmokeTest {
             File(app.filesDir, "device-smoke-result.json").writeText(report.toString(2))
             importedId?.let { File(app.noBackupFilesDir, "profiles/$it.enc").delete() }
         }
+    }
+
+    private fun verifyProxyHealth(model: BridgeViewModel, checks: JSONArray) {
+        val initial = model.screen.value.selected!!.overrides.selections
+        CoreController.setPolicyVisible(true)
+        try {
+            waitUntil("end-to-end proxy health", 20_000) {
+                val results = CoreController.proxyHealth.value
+                results["Controlled SS"]?.status == ProbeStatus.REACHABLE &&
+                    results["Slow SS"]?.status == ProbeStatus.TIMED_OUT &&
+                    results["Denied HTTP"]?.status == ProbeStatus.FAILED
+            }
+            val health = CoreController.proxyHealth.value.getValue("Controlled SS")
+            assertTrue("Missing successful latency", (health.latencyMs ?: -1L) >= 0)
+            CoreController.retestProxy("Controlled SS")
+            waitUntil("individual node retest") {
+                val next = CoreController.proxyHealth.value["Controlled SS"]
+                next?.status == ProbeStatus.REACHABLE && next.checkedAt!! > health.checkedAt!!
+            }
+            assertEquals("Testing proxies changed the selected exit", initial, model.screen.value.selected!!.overrides.selections)
+            checks.put(JSONObject().put("check", "proxy_health_reachable_timeout_failure_and_retest").put("passed", true))
+        } finally {
+            CoreController.setPolicyVisible(false)
+        }
+    }
+
+    private fun verifyModeSwitches(model: BridgeViewModel, runId: String, host: String, port: Int, checks: JSONArray) {
+        fun switch(mode: RoutingMode, target: String? = null) {
+            runBlocking { model.setRoutingMode(mode, target).join() }
+            assertEquals(model.screen.value.message, mode, CoreController.state.value.mode)
+            assertFalse(CoreController.state.value.reconnectRequired)
+            assertEquals(mode, model.screen.value.selected!!.overrides.mode)
+        }
+        val url = "http://$host:$port/probe/$runId"
+        switch(RoutingMode.DIRECT)
+        probe(runId, "mode-direct", beta, url, true, checks)
+        val priorIds = CoreController.connections.value.map { it.id }.toSet()
+        val address = InetSocketAddress("10.0.2.2", port)
+        Socket().use { tcp ->
+            tcp.soTimeout = 8000
+            tcp.connect(address, 5000)
+            tcp.getOutputStream().write("HEAD /health/ok HTTP/1.1\r\nHost: smoke.bridge.test\r\n\r\n".toByteArray())
+            val reader = tcp.getInputStream().bufferedReader()
+            assertTrue(reader.readLine().contains("204"))
+            while (!reader.readLine().isNullOrEmpty()) { /* consume response headers */ }
+            DatagramSocket().use { udp ->
+                udp.soTimeout = 5000
+                val payload = "udp-$runId".toByteArray()
+                udp.send(DatagramPacket(payload, payload.size, address))
+                val reply = DatagramPacket(ByteArray(payload.size), payload.size)
+                udp.receive(reply)
+                assertArrayEquals(payload, reply.data)
+                fun held() = CoreController.connections.value.filter {
+                    it.id !in priorIds && it.port == port && !it.closed && it.outbound == "DIRECT"
+                }
+                waitUntil("open TCP and UDP flows") { held().map { it.network }.toSet().containsAll(listOf("tcp", "udp")) }
+                val heldIds = held().map { it.id }
+                switch(RoutingMode.GLOBAL, "Controlled SS")
+                waitUntil("previous TCP and UDP flows closed") {
+                    heldIds.all { id -> CoreController.connections.value.any { it.id == id && it.closed } }
+                }
+                try { assertEquals(-1, reader.read()) } catch (_: SocketException) { /* native close may send RST */ }
+            }
+        }
+        probe(runId, "mode-global", beta, url, true, checks)
+        waitUntil("global target egress") {
+            CoreController.connections.value.any { beta in it.packages && it.host == host && it.rule == "全局代理" && it.routePath.lastOrNull() == "Controlled SS" }
+        }
+        switch(RoutingMode.RULE_BASED)
+        probe(runId, "mode-rule-reject", beta, url, false, checks)
+        checks.put(JSONObject().put("check", "mode_switch_closes_tcp_udp").put("passed", true))
     }
 
     private fun probe(runId: String, suffix: String, packageName: String, url: String, expected: Boolean, checks: JSONArray) {
