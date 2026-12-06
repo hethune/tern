@@ -33,8 +33,9 @@ public final class ProbeActivity extends Activity {
             result.put("success", false);
             result.put("dnsResolved", false);
             URL url = new URL(value);
-            // The harness only talks to its synthetic local domains or emulator host alias.
-            if (!url.getProtocol().equals("http") || !(url.getHost().endsWith(".bridge.test") || url.getHost().equals("10.0.2.2"))) throw new IllegalArgumentException("Not a controlled probe URL");
+            boolean publicCheck = url.toString().equals("https://www.gstatic.com/generate_204");
+            // Only synthetic origins and a fixed credential-free HTTPS connectivity check are allowed.
+            if (!publicCheck && (!url.getProtocol().equals("http") || !(url.getHost().endsWith(".bridge.test") || url.getHost().equals("10.0.2.2")))) throw new IllegalArgumentException("Not a controlled probe URL");
             JSONArray addresses = new JSONArray();
             for (InetAddress address : InetAddress.getAllByName(url.getHost())) addresses.put(address.getHostAddress());
             result.put("addresses", addresses);
@@ -44,8 +45,10 @@ public final class ProbeActivity extends Activity {
             connection.setReadTimeout(4000);
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);
-            connection.setRequestProperty("X-Probe-Package", getPackageName());
-            connection.setRequestProperty("X-Probe-Request", id);
+            if (!publicCheck) {
+                connection.setRequestProperty("X-Probe-Package", getPackageName());
+                connection.setRequestProperty("X-Probe-Request", id);
+            }
             int status = connection.getResponseCode();
             result.put("status", status);
             byte[] body = new byte[2048];
@@ -58,7 +61,7 @@ public final class ProbeActivity extends Activity {
                 }
             }
             result.put("body", new String(body, 0, count, StandardCharsets.UTF_8));
-            result.put("success", status == 200);
+            result.put("success", status == (publicCheck ? 204 : 200));
         } catch (Exception error) {
             try { result.put("error", error.getClass().getSimpleName()); } catch (Exception ignored) { }
         } finally {

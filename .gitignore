@@ -9,6 +9,7 @@ local.properties
 app/libs/*.aar
 app/libs/*.build-info.txt
 surge.conf
+/surge-*.conf
 *.p12
 *.pem
 *.key

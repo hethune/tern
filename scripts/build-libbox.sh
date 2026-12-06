@@ -26,6 +26,7 @@ fi
 printf '%s  %s\n' "$source_sha" "$archive" | shasum -a 256 -c -
 tar -xzf "$archive" -C "$SOURCE_DIR" --strip-components=1
 patch -d "$SOURCE_DIR" -p1 < "$ROOT/scripts/direct-dns.patch"
+patch -d "$SOURCE_DIR" -p1 < "$ROOT/scripts/proxy-destination.patch"
 # Only the managed checkout is patched. The extension is required by the Android ABI check.
 python3 - "$SOURCE_DIR" <<'PY'
 from pathlib import Path
@@ -90,5 +91,5 @@ mkdir -p "$GOPATH/pkg/gomobile"
 python3 "$ROOT/scripts/verify-libbox.py" "$BUILD_DIR/libbox.aar"
 go mod verify
 mv "$BUILD_DIR/libbox.aar" "$ROOT/app/libs/libbox.aar"
-{ printf 'sing-box %s archive SHA-256 %s\n' "$VERSION" "$source_sha"; go version; printf 'gomobile %s\n' "$GOMOBILE_VERSION"; shasum -a 256 "$ROOT/scripts/direct-dns.patch" "$ROOT/scripts/build-libbox.sh"; shasum -a 256 "$ROOT/app/libs/libbox.aar"; } > "$ROOT/app/libs/libbox.build-info.txt"
+{ printf 'sing-box %s archive SHA-256 %s\n' "$VERSION" "$source_sha"; go version; printf 'gomobile %s\n' "$GOMOBILE_VERSION"; shasum -a 256 "$ROOT/scripts/direct-dns.patch" "$ROOT/scripts/proxy-destination.patch" "$ROOT/scripts/build-libbox.sh"; shasum -a 256 "$ROOT/app/libs/libbox.aar"; } > "$ROOT/app/libs/libbox.build-info.txt"
 echo "Built $ROOT/app/libs/libbox.aar"

@@ -53,6 +53,8 @@
 
 ## DNS 与平台差异
 
+IP-CIDR 和 GEOIP 可在匹配期间解析目的域名。若最终策略组选中的出口是远端代理，客户端将原始目的域名交给代理解析。直连出口继续使用本地匹配所得的地址。
+
 - 支持普通 DNS IP、`system` / `syslib`、UDP/TCP/TLS URL 和 DoH。
 - 多个普通 DNS 上游生成 sing-box `evaluate` / `respond` 竞速规则：接受先就绪且 `response_rcode=NOERROR` 的响应；没有符合条件的结果时落到第一个上游。单个服务器直接作为默认上游。这是已实现的配置生成逻辑，仍需原生内核及网络测试验证。
 - 设置 `encrypted-dns-server` 后，常规查询只使用指定的 HTTPS/DoH 上游；多个加密上游同样生成竞速规则。第一个普通 `dns-server` 用来解析加密 DNS 端点的主机名，未配置普通 DNS 时使用系统解析。加密查询失败不会静默回退到明文 DNS，报告 `ENCRYPTED_DNS_ADAPTED`。此参数目前只接受 HTTPS 端点。

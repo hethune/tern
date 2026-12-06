@@ -72,6 +72,7 @@ Selected route = select, DIRECT, Controlled SS
 allow-{run}.bridge.test = 10.0.2.2
 block-{run}.bridge.test = 10.0.2.2
 [Rule]
+IP-CIDR,192.0.2.0/24,REJECT
 DOMAIN,allow-{run}.bridge.test,Selected route
 DOMAIN,block-{run}.bridge.test,REJECT
 FINAL,REJECT

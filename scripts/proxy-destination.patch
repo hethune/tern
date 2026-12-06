@@ -1,0 +1,26 @@
+--- a/route/route.go
++++ b/route/route.go
+@@ -167,6 +167,11 @@
+ 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
+ 	onClose = registerInterrupt(chain, conn, onClose)
+ 	outbound := chain[len(chain)-1]
++	// The Surge rule lookup is local. A remote proxy receives the original
++	// hostname and resolves it at the exit, even after IP/GEOIP matching.
++	if metadata.Destination.IsDomain() && outbound.Type() != C.TypeDirect {
++		metadata.DestinationAddresses = nil
++	}
+ 	if outboundHandler, isHandler := outbound.(adapter.ConnectionHandler); isHandler {
+ 		outboundHandler.NewConnection(ctx, conn, metadata, onClose)
+ 	} else {
+@@ -336,6 +341,11 @@
+ 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
+ 	onClose = registerInterrupt(chain, conn, onClose)
+ 	outbound := chain[len(chain)-1]
++	// The Surge rule lookup is local. A remote proxy receives the original
++	// hostname and resolves it at the exit, even after IP/GEOIP matching.
++	if metadata.Destination.IsDomain() && outbound.Type() != C.TypeDirect {
++		metadata.DestinationAddresses = nil
++	}
+ 	if outboundHandler, isHandler := outbound.(adapter.PacketConnectionHandler); isHandler {
+ 		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)
+ 	} else {

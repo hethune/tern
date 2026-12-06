@@ -1,13 +1,13 @@
 # 验证记录
 
-验证日期为 2026-11-23。Android 工具链为 JDK 17、Gradle 8.9、SDK 35、Build Tools 35.0.0 和 NDK 28.0.13004108。构建内核使用 Go 1.27.4、sing-box 1.14.4 和 SagerNet gomobile 0.1.12。
+构建与模拟器验证日期为 2026-11-23，真机验证日期为 2026-12-06。Android 工具链为 JDK 17、Gradle 8.9、SDK 35、Build Tools 35.0.0 和 NDK 28.0.13004108。构建内核使用 Go 1.27.4、sing-box 1.14.4 和 SagerNet gomobile 0.1.12。
 
 ## 构建与打包
 
-交付文件为 `app/build/outputs/apk/debug/app-debug.apk`，SHA-256 为 `788c5d99bad973274d7f708eafb136d551226fa9f63c2bc1bb371f36a570551d`。
+交付文件为 `app/build/outputs/apk/debug/app-debug.apk`，SHA-256 为 `b7da57c1712c587af1f68ffb0886e87a0b010e8edec5f02caf8bbac256ce1c5e`。
 
 - 通过固定版本 Gradle 运行 53 项核心 JVM 测试。Android 主 APK、仪器测试 APK 和两个不同应用 ID 的网络探针均已构建。
-- Android Lint 完成，0 个错误。当前的 6 个提示为固定依赖有新版本可用。
+- Android Lint 完成，0 个错误。当前的 10 个提示为固定依赖有新版本可用。
 - 调试 APK 通过 apksigner v2 签名及 16 KB ZIP 对齐检查。核验了 arm64-v8a 与 x86_64 的 libbox ELF 架构、16 KB 段对齐和 Java 桥接签名。
 - 从 APK 内逐个读取 238 份 GeoIP 规则集，SHA-256 均与锁文件相符。APK 未包含用户的示例配置。
 
@@ -37,6 +37,18 @@ Android 15（API 35）arm64-v8a 模拟器上的仪器测试通过。客户端从
 
 设备测试入口为 `scripts/device-smoke.sh emulator-<端口>`。测试需要已启动的专用模拟器、ADB、Python 3 和通过 `SING_BOX` 指定的本机 sing-box 1.14.4。脚本会在指定模拟器上重置客户端数据，安装两个独立 UID 的探针，并启动仅监听回环地址的 Shadowsocks 与 HTTP 服务。
 
+## Pixel 9 Pro 真机验收（2026-12-06）
+
+在 Android 16（API 36）上测试了手机已安装的 0.1.0 调试版。指定配置通过应用导入，解析出 16 个节点、6 个策略组和 4,642 条规则，激活检查无错误。按照原配置的路由和策略组选择，独立探针访问 `https://www.gstatic.com/generate_204` 得到 HTTP 204；原生连接记录同时匹配了该探针包名、目标域名和配置里的 Shadowsocks 出口。此项验证覆盖单次请求实际使用的节点。
+
+另使用 USB 转发至回环 HTTP 源站及 Shadowsocks 服务端，验证域名允许与拒绝、在线切换策略组，以及两个不同 UID 的 App 覆盖域名规则。源站只收到预期的三个请求。临时探针和 USB 端口映射已移除，VPN 已断开。手机保留了加密存储的原配置。
+
+在 Chrome 中复现了 Google 搜索返回 `ERR_CONNECTION_CLOSED`。旧版按原规则选中了预期的 Shadowsocks 出口，但四条发往 `www.google.com` 的 TCP 连接均未收到数据。在同一手机上临时让 Chrome 直接选用同一策略组，跳过前面的 IP 匹配后，搜索结果页成功加载。
+
+修复覆盖 TCP 和 UDP 代理转发。模拟器回归用例在域名规则之前加入需要解析域名的 IP 规则，核验 Shadowsocks 服务端实际收到原始域名，并验证直连、App 分流与 VPN 断开后的行为。见[回归记录](../.build/device-smoke/dd2888b641184753/result.json)。
+
+装回 Pixel 并使用原配置复测，Chrome 禁用缓存后取得了 Google 搜索结果，含 7 个指向 Android 开发者官网的链接。X 原生应用打开了公开账号页面，API 连接命中配置中的社交策略组，图片和视频域名命中主线路。YouTube 的 API 和视频 CDN 均通过主线路收到数据，但未观察到测试视频的播放进度持续增加。此项仅确认路由与回包。
+
 ## 覆盖范围
 
-Android 实体设备（含 Android 10）、移动网络与 Wi-Fi 切换、长时间后台运行，以及其余 Shadowsocks 加密和混淆组合尚需单独测试。导入语义、平台适配和明确支持的配置项见[兼容清单](COMPATIBILITY.md)。
+Android 10 真机、移动网络与 Wi-Fi 切换、长时间后台运行，以及其余 Shadowsocks 加密和混淆组合尚需单独测试。导入语义、平台适配和明确支持的配置项见[兼容清单](COMPATIBILITY.md)。

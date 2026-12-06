@@ -6,7 +6,7 @@ Android 10+ 原生代理客户端：导入 Surge 配置，按域名、IP 和 And
 ## 当前状态
 
 已生成 [Android 调试 APK](app/build/outputs/apk/debug/app-debug.apk)，支持 arm64-v8a 和 x86_64。Android 15 arm64 模拟器已实测从系统文件选择器导入配置、授权 VPN、按域名和 App 分流、运行中切换到 Shadowsocks，以及断开后恢复联网。
-本机回环服务验证了 Shadowsocks、VMess、Trojan、HTTP(S) 和 SOCKS5 数据传输。
+Android 16 的 Pixel 9 Pro 已验证真实配置的 Shadowsocks HTTPS 出口、域名规则和按 App 分流。本机回环服务验证了 Shadowsocks、VMess、Trojan、HTTP(S) 和 SOCKS5 数据传输。
 可在[验证记录](docs/VALIDATION.md)查看各层的实测结果、设备环境和未覆盖项，在[兼容清单](docs/COMPATIBILITY.md)查看导入限制。
 
 ## 工程
