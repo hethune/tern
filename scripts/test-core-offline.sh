@@ -17,4 +17,4 @@ java -cp "$KOTLIN_COMPILER_LIB/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
     -no-stdlib -no-reflect -jvm-target 1.8 -classpath "$CP" -d "$OUT/tests.jar" "${SOURCES[@]}"
 TESTS=()
 while IFS= read -r f; do TESTS+=("dev.surgebridge.core.$(basename "$f" .kt)"); done < <(find "$ROOT/core/src/test" -name '*Test.kt')
-java -cp "$OUT/tests.jar:$CP" org.junit.runner.JUnitCore "${TESTS[@]}"
+java -cp "$OUT/tests.jar:$ROOT/core/src/main/resources:$CP" org.junit.runner.JUnitCore "${TESTS[@]}"

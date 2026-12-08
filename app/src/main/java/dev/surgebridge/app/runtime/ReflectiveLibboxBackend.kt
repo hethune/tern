@@ -28,7 +28,9 @@ import kotlin.concurrent.write
  */
 internal class ReflectiveLibboxBackend(
     private val service: SurgeVpnService,
-    private val ruleAttributions: Map<Int, dev.surgebridge.core.RuleAttribution> = emptyMap()
+    private val ruleAttributions: Map<Int, dev.surgebridge.core.RuleAttribution> = emptyMap(),
+    private val profileId: String? = null,
+    private val continueSession: Boolean = false
 ) {
     private var trafficSession: Long? = null
     companion object {
@@ -144,7 +146,7 @@ internal class ReflectiveLibboxBackend(
             invoke(native, "startOrReloadService", json, construct("OverrideOptions"))
             prober = invoke(native, "newBridgeProber")
             client = invoke(clazz("Libbox"), "newStandaloneCommandClient")
-            val session = CoreController.trafficHistory.begin()
+            val session = CoreController.trafficHistory.begin(continueSession)
             trafficSession = session
             attachLogs(session)
         } catch (error: Exception) { close(); throw error }
@@ -169,7 +171,7 @@ internal class ReflectiveLibboxBackend(
     }
     fun beginAccounting() {
         CoreController.initializeTrafficAccounting(service)
-        CoreController.accounting.begin(requireNotNull(trafficSession))
+        CoreController.accounting.begin(requireNotNull(trafficSession), continueSession)
     }
 
     private fun recordStatus(session: Long, message: Any) {
@@ -206,7 +208,7 @@ internal class ReflectiveLibboxBackend(
     private fun connectionEvents(session: Long, events: Any) {
         val changes = iterate(invoke(events, "iterator")).map { event ->
             val type = (get(event, "Type") as Number).toInt()
-            val id = get(event, "ID") as String
+            val id = "$session/${get(event, "ID")}"
             val connection = get(event, "Connection")
             if (connection == null) {
                 val closedAt = if (type == 2) (get(event, "ClosedAt") as Number).toLong() else null
@@ -229,7 +231,7 @@ internal class ReflectiveLibboxBackend(
                     attribution?.description ?: string("Rule"), outbound, chain,
                     number("UplinkTotal"), number("DownlinkTotal"), type == 2 || closedAt != null, number("CreatedAt"), closedAt,
                     uid, blocked, attribution?.location?.forDisplay(), attribution?.policy?.takeUnless { attribution.hidePolicy }
-                        ?: path.firstOrNull().orEmpty(), path)
+                        ?: path.firstOrNull().orEmpty(), path, profileId)
                 TrafficHistory.Change.Record(record)
             }
         }

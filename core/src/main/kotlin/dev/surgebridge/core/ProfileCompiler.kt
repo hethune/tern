@@ -76,6 +76,20 @@ class ProfileCompiler {
                 attributions[rules.lastIndex] = RuleAttribution("App · ${app.packageName}", app.policy)
             }
             overrides.apps.groupBy { it.packageName }.filterValues { it.size > 1 }.keys.forEach { issue("DUPLICATE_APP", "Multiple overrides for package $it") }
+            val domainKeys = mutableSetOf<Pair<String, Boolean>>()
+            for (rule in overrides.domains) {
+                val location = SourceLocation("Tern")
+                if (RuleHosts.normalize(rule.host) != rule.host || rule.suffix && rule.host !in RuleHosts.scopes(rule.host)) {
+                    issue("INVALID_DOMAIN_OVERRIDE", "Invalid custom domain scope", location)
+                    continue
+                }
+                if (!domainKeys.add(rule.host to rule.suffix)) issue("DUPLICATE_DOMAIN", "Duplicate custom domain rule for ${rule.host}", location)
+                checkTarget(rule.policy, location)
+                val type = if (rule.suffix) "DOMAIN-SUFFIX" else "DOMAIN"
+                val field = if (rule.suffix) "domain_suffix" else "domain"
+                rules.add(withAction(obj(field to listOf(rule.host)), rule.policy))
+                attributions[rules.lastIndex] = RuleAttribution("自定义 · $type,${rule.host}", rule.policy)
+            }
             for (rule in profile.rules) {
                 if (contains(rule.condition, setOf("PROCESS-NAME", "USER-AGENT", "URL-REGEX"))) {
                     warn("INACTIVE_PLATFORM_RULE", "Rule requires manual Android App binding or unsupported HTTP inspection; it is not active.", rule.location)

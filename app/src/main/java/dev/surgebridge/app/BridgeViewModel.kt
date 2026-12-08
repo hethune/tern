@@ -48,6 +48,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             try { withContext(Dispatchers.IO) { block() } }
             catch (e: Exception) {
                 val message = when {
+                    e is RuleEditError -> e.message.orEmpty()
                     e is java.io.FileNotFoundException -> "缺少文件或 GeoIP 资源。请绑定引用文件，或使用包含 GeoIP 数据的构建。"
                     e.message?.startsWith("Native proxy engine") == true -> "未安装代理内核，请先运行 build-libbox.sh 后重新构建 APK。"
                     e.message?.contains("Native engine lacks") == true -> "代理内核缺少本应用需要的扩展，请重新构建 libbox。"
@@ -107,14 +108,90 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         load(current.copy(resources = current.resources + (reference to CachedResource(text, System.currentTimeMillis()))),
             persist = true, rejectErrors = reference in current.resources && mutable.value.compiled != null)
     }
-    fun setAppPolicy(packageName: String, policy: String?) = work {
-        checkEditable()
-        val current = mutable.value.selected ?: return@work
-        val target = mutable.value.apps.first { it.packageName == packageName }
-        val siblings = mutable.value.apps.filter { it.uid == target.uid }.map { it.packageName }.toSet()
-        val remaining = current.overrides.apps.filter { it.packageName !in siblings }
-        val updated = if (policy == null) remaining else remaining + siblings.map { AppOverride(it, policy) }
-        load(current.copy(overrides = current.overrides.copy(apps = updated)), persist = true)
+    fun setAppPolicy(packageName: String, policy: String?, expectedProfileId: String? = screen.value.selected?.id,
+                     onApplied: () -> Unit = {}) = editRules(expectedProfileId, onApplied) { overrides ->
+        val apps = mutable.value.apps
+        val target = apps.firstOrNull { it.packageName == packageName }
+            ?: throw RuleEditError("找不到此应用，请重新搜索。")
+        val siblings = apps.filter { it.uid == target.uid }.map { it.packageName }.toSet()
+        val remaining = overrides.apps.filter { it.packageName !in siblings }
+        overrides.copy(apps = if (policy == null) remaining else remaining + siblings.map { AppOverride(it, policy) })
+    }
+
+    fun setDomainPolicy(host: String, suffix: Boolean, policy: String?, expectedProfileId: String,
+                        onApplied: () -> Unit = {}) = editRules(expectedProfileId, onApplied) { overrides ->
+        overrides.withDomainPolicy(host, suffix, policy)
+    }
+
+    private class RuleEditError(message: String) : Exception(message)
+
+    private fun editRules(expectedId: String?, onApplied: () -> Unit, update: (RuntimeOverrides) -> RuntimeOverrides) = work {
+        val state = mutable.value
+        val selected = state.selected?.takeIf { it.id == expectedId }
+            ?: throw RuleEditError("配置已切换，请重新选择要修改的规则。")
+        val liveState = runtime.value
+        val status = liveState.status
+        if (status == CoreController.Status.STARTING || status == CoreController.Status.STOPPING)
+            throw RuleEditError("连接状态正在切换，请稍后重试。")
+        val running = status == CoreController.Status.RUNNING
+        val service = CoreController.activeService
+        if (running && (service == null || CoreController.activeProfileId != expectedId))
+            throw RuleEditError("当前连接使用其他配置，请重新打开编辑器。")
+        val original = store.read(selected.id)
+        val candidate = prepare(original.copy(overrides = update(original.overrides)), refresh = false, stamp = true)
+        val commit = {
+            if (!store.compareAndSave(original, candidate.saved))
+                throw RuleEditError("配置已更新，请重试。")
+        }
+        if (candidate.compiled.json == null || candidate.hasErrors) {
+            // Offline, allow an invalid profile to be repaired one rule at a time.
+            // Only accept a strict reduction of existing errors; never add another broken rule.
+            val oldErrors = if (running) emptySet() else prepare(original, refresh = false, stamp = false)
+                .diagnostics.filter { it.severity == Severity.ERROR }.toSet()
+            val newErrors = candidate.diagnostics.filter { it.severity == Severity.ERROR }.toSet()
+            if (!running && runtime.value.status == status && candidate.failures.isEmpty() &&
+                oldErrors.containsAll(newErrors) && newErrors.size < oldErrors.size) {
+                commit()
+                show(candidate, refreshList = true)
+                mutable.value = mutable.value.copy(message = "规则已保存，配置中还有其他错误需要修复。")
+                withContext(Dispatchers.Main.immediate) { onApplied() }
+            } else {
+                mutable.value = state.copy(candidateDiagnostics = candidate.diagnostics,
+                    message = "规则未保存，请检查出口是否仍存在，并查看配置兼容报告。")
+            }
+            return@work
+        }
+        // A background resource refresh may prepare a different profile for the next
+        // reconnect. Keep the live rules, mode and global selector on that engine's revision.
+        val liveProfile = if (running) service?.runningProfile ?: throw RuleEditError("连接已结束。") else candidate.profile
+        val storedOverrides = candidate.saved.overrides
+        val liveOverrides = if (running) storedOverrides.copy(mode = liveState.mode, globalTarget = liveState.globalTarget)
+            else storedOverrides
+        val compiled = if (liveProfile == candidate.profile && liveOverrides == storedOverrides) candidate.compiled
+            else ProfileCompiler().compile(liveProfile, liveOverrides)
+        val config = prepareGeoip(compiled.json ?: throw RuleEditError("当前连接的配置不支持这个出口。"), selected.id)
+        if (CoreController.checkConfig(app, config).isFailure) throw RuleEditError("内核校验失败，规则未保存。")
+        if (running) {
+            val request = CoreController.StartRequest(config, selected.name, liveProfile, liveOverrides.mode,
+                liveOverrides.globalTarget, compiled.ruleAttributions, selected.id)
+            if (!requireNotNull(service).applyRules(request, commit)) {
+                throw RuleEditError(if (runtime.value.status == CoreController.Status.RUNNING)
+                    "规则应用失败，原配置正在运行。" else "规则应用失败，VPN 已停止。")
+            }
+        } else {
+            if (runtime.value.status != status) throw RuleEditError("连接状态已改变，请重试。")
+            commit()
+        }
+        val displayed = candidate.saved.copy(overrides = liveOverrides)
+        show(candidate.copy(saved = displayed, profile = liveProfile, compiled = compiled), refreshList = true)
+        val message = when {
+            liveOverrides.mode != RoutingMode.RULE_BASED -> "规则已保存，切回规则分流后生效。"
+            running -> "规则已应用。"
+            else -> "规则已保存，下次连接时生效。"
+        }
+        mutable.value = mutable.value.copy(message = if (running && liveOverrides.mode != storedOverrides.mode)
+            "$message 更新后的配置将在下次连接时使用规则分流。" else message)
+        withContext(Dispatchers.Main.immediate) { onApplied() }
     }
     fun setCredentials(node: String, fields: Map<String, String>?) = work {
         checkEditable()
@@ -173,31 +250,43 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun dismissMessage() { mutable.value = mutable.value.copy(message = "") }
 
     private fun checkEditable() {
-        check(runtime.value.status !in listOf(CoreController.Status.STARTING, CoreController.Status.RUNNING, CoreController.Status.STOPPING)) { "请先断开 VPN 后修改配置或 App 规则" }
+        check(runtime.value.status !in listOf(CoreController.Status.STARTING, CoreController.Status.RUNNING, CoreController.Status.STOPPING)) { "请先断开 VPN 后修改配置" }
     }
-    private fun load(record: SavedProfile, refresh: Boolean = false, persist: Boolean = false, rejectErrors: Boolean = false) {
+    private data class Prepared(val saved: SavedProfile, val profile: Profile, val compiled: CompileResult,
+                                val diagnostics: List<Diagnostic>, val failures: List<String>, val corrected: Boolean) {
+        val hasErrors get() = diagnostics.any { it.severity == Severity.ERROR } || failures.isNotEmpty()
+    }
+
+    private fun prepare(record: SavedProfile, refresh: Boolean, stamp: Boolean): Prepared {
         val resources = ResourceRepository(record.resources, refresh)
         val parsed = ProfileExpander().expand(ProfileParser().parse(record.text, record.name), resources)
-        val targets = parsed.profile.globalProxyTargets()
-        val overrides = if (parsed.hasErrors) record.overrides else record.overrides.withAvailableTargets(targets)
-        val corrected = overrides != record.overrides
+        val overrides = if (parsed.hasErrors) record.overrides else record.overrides.withAvailableTargets(parsed.profile.globalProxyTargets())
         val compiled = if (!parsed.hasErrors) ProfileCompiler().compile(parsed.profile, overrides) else CompileResult(null, emptyList())
-        val diagnostic = (parsed.diagnostics + compiled.diagnostics).distinct()
-        // A failed resource refresh must not replace the last complete resource snapshot.
-        if ((refresh || rejectErrors) && (diagnostic.any { it.severity == Severity.ERROR } || resources.failures.isNotEmpty())) {
-            mutable.value = mutable.value.copy(message = "更新未通过检查，保留旧配置和缓存。", candidateDiagnostics = diagnostic)
+        val saved = record.copy(resources = resources.cache.toMap(), overrides = overrides,
+            updatedAt = if (stamp) System.currentTimeMillis() else record.updatedAt)
+        return Prepared(saved, parsed.profile, compiled, (parsed.diagnostics + compiled.diagnostics).distinct(),
+            resources.failures, overrides != record.overrides)
+    }
+
+    private fun load(record: SavedProfile, refresh: Boolean = false, persist: Boolean = false, rejectErrors: Boolean = false) {
+        val prepared = prepare(record, refresh, stamp = persist)
+        if ((refresh || rejectErrors) && prepared.hasErrors) {
+            mutable.value = mutable.value.copy(message = "更新未通过检查，保留旧配置和缓存。", candidateDiagnostics = prepared.diagnostics)
             return
         }
-        val saved = record.copy(resources = resources.cache.toMap(), overrides = overrides,
-            updatedAt = if (persist) System.currentTimeMillis() else record.updatedAt)
-        if (persist || corrected) store.save(saved)
+        val write = persist || prepared.corrected
+        if (write) store.save(prepared.saved)
+        show(prepared, refreshList = write)
+    }
+
+    private fun show(prepared: Prepared, refreshList: Boolean) {
         mutable.value = mutable.value.copy(
-            profiles = if (persist || corrected) store.list() else mutable.value.profiles,
-            selected = saved, profile = parsed.profile, diagnostics = diagnostic, candidateDiagnostics = emptyList(),
-            ruleAttributions = compiled.ruleAttributions,
-            compiled = if (diagnostic.none { it.severity == Severity.ERROR }) compiled.json else null,
-            globalTargets = targets,
-            message = (resources.failures + listOfNotNull(if (corrected) "原全局代理已从配置移除，已恢复规则模式。" else null)).distinct().joinToString("；")
+            profiles = if (refreshList) store.list() else mutable.value.profiles,
+            selected = prepared.saved, profile = prepared.profile, diagnostics = prepared.diagnostics, candidateDiagnostics = emptyList(),
+            ruleAttributions = prepared.compiled.ruleAttributions,
+            compiled = prepared.compiled.json?.takeIf { prepared.diagnostics.none { d -> d.severity == Severity.ERROR } },
+            globalTargets = prepared.profile.globalProxyTargets(),
+            message = (prepared.failures + listOfNotNull(if (prepared.corrected) "原全局代理已从配置移除，已恢复规则模式。" else null)).distinct().joinToString("；")
         )
     }
     private fun prepareGeoip(config: String, profileId: String): String {

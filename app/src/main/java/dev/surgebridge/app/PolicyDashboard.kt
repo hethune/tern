@@ -33,7 +33,7 @@ internal val RoutingMode.displayName: String get() = when (this) {
 internal fun RoutingMode.description(target: String?) = when (this) {
     RoutingMode.DIRECT -> "所有应用流量直接连接目的地。"
     RoutingMode.GLOBAL -> "所有应用流量通过 ${target ?: "所选代理"}。"
-    RoutingMode.RULE_BASED -> "App 单独设置 → 配置规则 → FINAL"
+    RoutingMode.RULE_BASED -> "App 单独设置 → 自定义域名 → 配置规则 → FINAL"
 }
 
 @Composable

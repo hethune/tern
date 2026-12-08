@@ -37,6 +37,8 @@ internal class TrafficAccounting(private val elapsedMillis: () -> Long) {
     private var lastSaved: TrafficCheckpoint? = null
     private var savedAt = 0L
     private var activeSession: Long? = null
+    private var sessionBaseUpload = 0L
+    private var sessionBaseDownload = 0L
     private var sampledAt: Long? = null
     private var sampledUpload = 0L
     private var sampledDownload = 0L
@@ -60,12 +62,14 @@ internal class TrafficAccounting(private val elapsedMillis: () -> Long) {
         checkpoint(elapsedMillis(), force = true)
     }
 
-    @Synchronized fun begin(session: Long) {
+    @Synchronized fun begin(session: Long, continueSession: Boolean = false) {
         check(store != null)
         activeSession = session
         sampledAt = null
-        mutable.value = mutable.value.copy(running = true, hasSession = true, sessionUpload = 0,
-            sessionDownload = 0, uploadBytesPerSecond = null, downloadBytesPerSecond = null)
+        sessionBaseUpload = if (continueSession) mutable.value.sessionUpload else 0
+        sessionBaseDownload = if (continueSession) mutable.value.sessionDownload else 0
+        mutable.value = mutable.value.copy(running = true, hasSession = true, sessionUpload = sessionBaseUpload,
+            sessionDownload = sessionBaseDownload, uploadBytesPerSecond = null, downloadBytesPerSecond = null)
         checkpoint(elapsedMillis(), force = true)
     }
 
@@ -80,8 +84,8 @@ internal class TrafficAccounting(private val elapsedMillis: () -> Long) {
         val now = elapsedMillis()
         val previous = mutable.value
         // These counters are cumulative within one engine. Ignore duplicate or older snapshots.
-        val up = maxOf(previous.sessionUpload, upload)
-        val down = maxOf(previous.sessionDownload, download)
+        val up = maxOf(previous.sessionUpload, sessionBaseUpload + upload)
+        val down = maxOf(previous.sessionDownload, sessionBaseDownload + download)
         val interval = sampledAt?.let { now - it }
         val uploadRate = rate(up - sampledUpload, interval, previous.uploadBytesPerSecond)
         val downloadRate = rate(down - sampledDownload, interval, previous.downloadBytesPerSecond)

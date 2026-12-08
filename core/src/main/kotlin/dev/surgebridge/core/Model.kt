@@ -47,12 +47,14 @@ data class ParseResult(val profile: Profile, val diagnostics: List<Diagnostic>) 
     val hasErrors: Boolean get() = diagnostics.any { it.severity == Severity.ERROR }
 }
 data class AppOverride(val packageName: String, val policy: String)
+data class DomainOverride(val host: String, val suffix: Boolean, val policy: String)
 data class RuntimeOverrides(
     val apps: List<AppOverride> = emptyList(),
     val selections: Map<String, String> = emptyMap(),
     val credentials: Map<String, Map<String, String>> = emptyMap(),
     val mode: RoutingMode = RoutingMode.RULE_BASED,
-    val globalTarget: String? = null
+    val globalTarget: String? = null,
+    val domains: List<DomainOverride> = emptyList()
 )
 /** Zero-based native terminal rule index is the key in CompileResult.ruleAttributions. */
 data class RuleAttribution(val description: String, val policy: String, val location: SourceLocation? = null, val hidePolicy: Boolean = false)

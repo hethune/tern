@@ -24,6 +24,17 @@ class TrafficHistoryTest {
         assertEquals(7, history.records.value.first { it.id == "live" }.download)
     }
 
+    @Test fun hotReloadKeepsTheOldConnectionDecisionBesideTheNewOne() {
+        val history = TrafficHistory()
+        val before = history.begin()
+        history.apply(before, listOf(record("previous")), false)
+        history.end(before, 200)
+        val after = history.begin(continueSession = true)
+        history.apply(after, listOf(record("next")), true)
+        assertEquals(200L, history.records.value.first { it.id == "previous" }.closedAt)
+        assertFalse(history.records.value.first { it.id == "next" }.closed)
+    }
+
     @Test fun disconnectKeepsRowsAndLateCallbacksCannotMixSessions() {
         val history = TrafficHistory()
         val first = history.begin()

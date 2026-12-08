@@ -184,8 +184,8 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                Page.Apps -> AppsPage(state, connected, vm)
-                Page.Traffic -> TrafficPage(state.apps)
+                Page.Apps -> AppsPage(state, runtime, vm)
+                Page.Traffic -> TrafficPage(state, runtime, vm)
             }
         }
     }
@@ -296,17 +296,17 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@Composable private fun AppsPage(state: ScreenState, connected: Boolean, vm: BridgeViewModel) {
-    var query by remember { mutableStateOf("") }
-    var showSystem by remember { mutableStateOf(false) }
-    var processToBind by remember { mutableStateOf<Rule?>(null) }
+@Composable private fun AppsPage(state: ScreenState, runtime: CoreController.CoreState, vm: BridgeViewModel) {
+    var query by rememberSaveable { mutableStateOf("") }
+    var showSystem by rememberSaveable { mutableStateOf(false) }
+    var processToBind by remember(state.selected?.id) { mutableStateOf<Rule?>(null) }
+    var editing by remember(state.selected?.id) { mutableStateOf<RuleSubject?>(null) }
     val profile = state.profile
-    val targets = listOf("DIRECT", "REJECT") + profile?.proxies.orEmpty().map { it.name } + profile?.groups.orEmpty().map { it.name }
+    val editable = state.canEditRules(runtime)
     val processes = profile?.rules.orEmpty().filter { it.condition.type == "PROCESS-NAME" }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { Text("App 分流", style = MaterialTheme.typography.titleLarge) }
-        item { Text("规则分流模式下，App 设置优先于配置规则。共享 UID 的应用会一起设置。") }
-        if (connected) item { Text("断开 VPN 后可修改 App 规则。") }
+        item { Text("规则分流模式下，App 规则优先于域名规则。") }
         if (processes.isNotEmpty()) item {
             var expanded by remember { mutableStateOf(false) }
             Box {
@@ -324,30 +324,27 @@ class MainActivity : ComponentActivity() {
                 Text(installed.label, fontWeight = FontWeight.Bold)
                 Text(installed.packageName, style = MaterialTheme.typography.bodySmall)
                 val policy = state.selected?.overrides?.apps?.firstOrNull { it.packageName == installed.packageName }?.policy
-                AppPolicyPicker(policy, targets, profile != null && !connected && !state.busy) { vm.setAppPolicy(installed.packageName, it) }
-                processToBind?.let { rule -> TextButton(enabled = !connected && !state.busy, onClick = { vm.setAppPolicy(installed.packageName, rule.policy); processToBind = null }) { Text("绑定到 ${rule.policy}") } }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(policy ?: "跟随规则", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    OutlinedButton(enabled = editable, onClick = {
+                        editing = RuleSubject.App(installed)
+                    }) { Text("改分流") }
+                }
+                processToBind?.let { rule -> TextButton(enabled = editable, onClick = { editing = RuleSubject.App(installed, rule.policy); processToBind = null }) { Text("绑定到 ${rule.policy}") } }
             } }
         }
     }
+    editing?.let { target ->
+        RuleEditor(target, state, runtime, vm, onChange = { editing = it }, onDismiss = { editing = null })
+    }
 }
 
-@Composable private fun PolicyPicker(selected: String, choices: List<String>, enabled: Boolean, onSelect: (String) -> Unit) {
+@Composable internal fun PolicyPicker(selected: String, choices: List<String>, enabled: Boolean, onSelect: (String) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         OutlinedButton(enabled = enabled, onClick = { expanded = true }) { Text(selected) }
         DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
             choices.forEach { choice -> DropdownMenuItem(text = { Text(choice) }, onClick = { expanded = false; onSelect(choice) }) }
-        }
-    }
-}
-
-@Composable private fun AppPolicyPicker(selected: String?, choices: List<String>, enabled: Boolean, onSelect: (String?) -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    Box {
-        OutlinedButton(enabled = enabled, onClick = { expanded = true }) { Text(selected?.let { "出口：$it" } ?: "跟随配置") }
-        DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
-            DropdownMenuItem(text = { Text("跟随配置（无 App 覆盖）") }, onClick = { expanded = false; onSelect(null) })
-            choices.forEach { choice -> DropdownMenuItem(text = { Text("出口：$choice") }, onClick = { expanded = false; onSelect(choice) }) }
         }
     }
 }

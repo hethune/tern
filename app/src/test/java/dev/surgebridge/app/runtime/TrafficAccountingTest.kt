@@ -92,6 +92,22 @@ class TrafficAccountingTest {
         assertEquals(7L, open().stats.value.bootDownload)
     }
 
+    @Test fun hotReloadContinuesOneSessionAcrossIndependentNativeCounters() {
+        val meter = open()
+        meter.begin(1)
+        meter.sample(1, 30, 100)
+        meter.end(1)
+        meter.begin(2, continueSession = true)
+        meter.sample(1, 9999, 9999)
+        meter.sample(2, 1, 9)
+        clock += 1000
+        meter.sample(2, 3, 17)
+        assertEquals(33L, meter.stats.value.sessionUpload)
+        assertEquals(117L, meter.stats.value.bootDownload)
+        assertEquals(117L, meter.stats.value.sessionDownload)
+        assertEquals(8L, meter.stats.value.downloadBytesPerSecond)
+    }
+
     @Test fun totalsRemainMonotonicBeyondInspectorHistoryLimit() {
         val meter = open()
         meter.begin(1)

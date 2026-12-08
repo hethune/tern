@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.surgebridge.app.runtime.CoreController
 import dev.surgebridge.app.runtime.CoreController.ConnectionRecord
+import dev.surgebridge.core.RuleHosts
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -25,7 +26,8 @@ import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun TrafficPage(apps: List<InstalledApp>) {
+internal fun TrafficPage(state: ScreenState, runtime: CoreController.CoreState, vm: BridgeViewModel) {
+    val apps = state.apps
     val records by CoreController.connections.collectAsStateWithLifecycle()
     val labels = remember(apps) { apps.associate { it.packageName to it.label } }
     var logsOpen by rememberSaveable { mutableStateOf(false) }
@@ -49,7 +51,12 @@ internal fun TrafficPage(apps: List<InstalledApp>) {
     var scope by rememberSaveable { mutableStateOf<String?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
     var picking by rememberSaveable { mutableStateOf(false) }
-    var detail by remember { mutableStateOf<ConnectionRecord?>(null) }
+    var detail by remember(state.selected?.id) { mutableStateOf<ConnectionRecord?>(null) }
+    var editing by remember(state.selected?.id) { mutableStateOf<RuleSubject?>(null) }
+    val queryHost = remember(query) { RuleHosts.normalize(query) }
+    val queryIsDomain = queryHost != null && (byHost || "://" in query ||
+        ('.' in queryHost && queryHost !in labels))
+    val editable = state.canEditRules(runtime)
 
     val recent = remember(records, activeOnly) {
         records.asSequence().filter { !activeOnly || !it.closed }.sortedByDescending { it.createdAt }.toList()
@@ -62,7 +69,9 @@ internal fun TrafficPage(apps: List<InstalledApp>) {
         val term = query.trim()
         recent.filter { r ->
             (scope == null || scope in r.keys(byHost)) && (term.isEmpty() ||
-                (r.packages + r.appsLabel(labels) + r.host + r.destination + r.rule + r.routePath).any { it.contains(term, true) })
+                (r.packages + r.appsLabel(labels) + r.host + r.destination + r.rule + r.routePath).any { it.contains(term, true) } ||
+                (queryHost != null && (r.host.contains(queryHost, true) || (r.host.any { it.code > 127 } &&
+                    RuleHosts.normalize(r.host)?.contains(queryHost, true) == true))))
         }
     }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
@@ -82,7 +91,7 @@ internal fun TrafficPage(apps: List<InstalledApp>) {
                     }
                     OutlinedTextField(value = query, onValueChange = { query = it }, singleLine = true,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                        placeholder = { Text("搜索应用、主机或规则") },
+                        placeholder = { Text("搜索应用、域名、链接或规则") },
                         trailingIcon = if (query.isBlank()) null else { { TextButton(onClick = { query = "" }) { Text("清除") } } })
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         FilterChip(selected = !byHost, onClick = { byHost = false; scope = null }, label = { Text("按应用") })
@@ -90,6 +99,14 @@ internal fun TrafficPage(apps: List<InstalledApp>) {
                         TextButton(onClick = { picking = true }, modifier = Modifier.weight(1f)) {
                             Text((scope?.let { if (byHost) it else labels[it] ?: it } ?: if (byHost) "所有主机" else "所有应用") + " ▾",
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    if (queryIsDomain && queryHost != null && state.selected != null) {
+                        TextButton(enabled = editable, onClick = {
+                            val origin = if (byHost) null else apps.firstOrNull { it.packageName == scope }
+                            editing = RuleSubject.Domain(queryHost, origin)
+                        }) {
+                            Text("编辑域名 · $queryHost")
                         }
                     }
                     if (visible.isEmpty()) {
@@ -134,10 +151,31 @@ internal fun TrafficPage(apps: List<InstalledApp>) {
             }
         }
     }
-    detail?.let { chosen ->
-        val latest = records.firstOrNull { it.id == chosen.id } ?: chosen
+    val target = editing
+    if (target != null) {
+        RuleEditor(target, state, runtime, vm, observed = detail, onChange = { editing = it },
+            onDismiss = { editing = null; detail = null })
+    } else detail?.let { chosen ->
+        val latest = records.firstOrNull { it.id == chosen.id && it.profileId == chosen.profileId } ?: chosen
+        val sameProfile = latest.profileId != null && latest.profileId == state.selected?.id
         ModalBottomSheet(onDismissRequest = { detail = null }) {
-            TrafficDetail(latest, labels)
+            TrafficDetail(latest, labels) {
+                if (sameProfile) {
+                    val host = remember(latest.host) { RuleHosts.normalize(latest.host) }
+                    val origins = remember(apps, latest.packages, latest.uid) {
+                        apps.filter { it.packageName in latest.packages && (latest.uid == null || latest.uid == it.uid) }.distinctBy { it.uid }
+                    }
+                    if (host != null) OutlinedButton(enabled = editable,
+                        onClick = { editing = RuleSubject.Domain(host, origins.singleOrNull()) }) { Text("改这个域名") }
+                    origins.forEach { installed ->
+                        OutlinedButton(enabled = editable, onClick = { editing = RuleSubject.App(installed) }) {
+                            Text(if (origins.size == 1) "改这个 App" else "改 ${installed.label}")
+                        }
+                    }
+                } else if (latest.profileId != null) {
+                    Text("切换到这条连接所属的配置后可修改规则。", style = MaterialTheme.typography.bodySmall)
+                }
+            }
         }
     }
 }
@@ -180,7 +218,7 @@ private fun ConnectionRecord.keys(byHost: Boolean): List<String> =
 private fun ConnectionRecord.appsLabel(labels: Map<String, String>) =
     keys(false).joinToString(" / ") { labels[it] ?: it }
 
-private fun ConnectionRecord.exitLabel() = if (blocked) "REJECT" else routePath.lastOrNull() ?: outbound.ifBlank { "未知出口" }
+internal fun ConnectionRecord.exitLabel() = if (blocked) "REJECT" else routePath.lastOrNull() ?: outbound.ifBlank { "未知出口" }
 
 @Composable
 private fun ConnectionStatus(record: ConnectionRecord) {
@@ -196,7 +234,7 @@ private fun ConnectionStatus(record: ConnectionRecord) {
 }
 
 @Composable
-private fun TrafficDetail(r: ConnectionRecord, labels: Map<String, String>) {
+private fun TrafficDetail(r: ConnectionRecord, labels: Map<String, String>, actions: @Composable () -> Unit) {
     var now by remember(r.id) { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(r.id, r.closed) {
         while (!r.closed) { now = System.currentTimeMillis(); delay(1000) }
@@ -218,6 +256,7 @@ private fun TrafficDetail(r: ConnectionRecord, labels: Map<String, String>) {
             Text("连接详情", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
             ConnectionStatus(r)
         } }
+        item { Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) { actions() } }
         items(details.filter { it.second.isNotBlank() }) { (label, value) ->
             Row(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
                 Text(label, Modifier.width(90.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)

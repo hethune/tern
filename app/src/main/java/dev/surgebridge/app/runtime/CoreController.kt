@@ -29,7 +29,7 @@ object CoreController {
         val chain: List<String>, val upload: Long, val download: Long, val closed: Boolean,
         val createdAt: Long = 0, val closedAt: Long? = null, val uid: Int? = null,
         val blocked: Boolean = false, val ruleLocation: SourceLocation? = null,
-        val policy: String = "", val routePath: List<String> = emptyList()
+        val policy: String = "", val routePath: List<String> = emptyList(), val profileId: String? = null
     ) {
         val host: String get() = domain.ifBlank {
             when {

@@ -16,9 +16,11 @@ internal class TrafficHistory(private val finishedLimit: Int = 500) {
     private val mutable = MutableStateFlow<List<ConnectionRecord>>(emptyList())
     val records = mutable.asStateFlow()
 
-    @Synchronized fun begin(): Long {
-        byId.clear()
-        mutable.value = emptyList()
+    @Synchronized fun begin(continueSession: Boolean = false): Long {
+        if (!continueSession) {
+            byId.clear()
+            mutable.value = emptyList()
+        }
         return ++generation
     }
 

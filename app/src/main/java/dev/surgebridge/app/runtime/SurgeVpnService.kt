@@ -33,7 +33,9 @@ class SurgeVpnService : VpnService() {
     private val mutation = Mutex()
     private var backend: ReflectiveLibboxBackend? = null
     internal var tunDescriptor: ParcelFileDescriptor? = null
-    private var current: CoreController.StartRequest? = null
+    @Volatile private var current: CoreController.StartRequest? = null
+    internal val runningProfile get() = current?.profile
+    private val liveSelections = mutableMapOf<String, String>()
     private var probeJob: Job? = null
     @Volatile private var probes: ProxyProbeSession? = null
     @Volatile private var networkGeneration = 0L
@@ -65,9 +67,18 @@ class SurgeVpnService : VpnService() {
         // Restarting without in-memory configuration must never create an empty/direct VPN.
         return START_NOT_STICKY
     }
-    private fun activate(request: CoreController.StartRequest) {
+    internal suspend fun applyRules(request: CoreController.StartRequest, commit: () -> Unit): Boolean = mutation.withLock {
+        val state = CoreController.state.value
+        check(!destroyed && CoreController.activeService === this && state.status == CoreController.Status.RUNNING)
+        check(current?.profileId == request.profileId && request.profileId != null)
+        check(state.mode == request.mode && state.globalTarget == request.globalTarget)
+        activate(request, commit)
+    }
+
+    private fun activate(request: CoreController.StartRequest, commit: (() -> Unit)? = null): Boolean {
         val previous = current
         val previousRouting = CoreController.state.value
+        val previousSelections = liveSelections.toMap()
         var replacing = false
         try {
             check(!destroyed) { "Service has stopped" }
@@ -78,29 +89,35 @@ class SurgeVpnService : VpnService() {
             backend?.close()
             backend = null
             closeTun()
-            val next = ReflectiveLibboxBackend(this, ruleAttributions = request.ruleAttributions)
+            val next = ReflectiveLibboxBackend(this, request.ruleAttributions, request.profileId, continueSession = commit != null)
             backend = next
             next.start(request.config)
+            if (commit != null) previousSelections.forEach { (group, member) -> next.select(group, member) }
             check(next.confirmedMode() == request.mode) { "Unexpected initial routing mode" }
             check(!destroyed) { "Service stopped during activation" }
             next.beginAccounting()
+            startProbes(request, if (commit != null) previousSelections else emptyMap())
+            commit?.invoke()
+            if (commit == null) liveSelections.clear()
             current = request
             CoreController.activeProfileId = request.profileId
             CoreController.publish(CoreController.Status.RUNNING, request.name, mode = request.mode, globalTarget = request.globalTarget)
-            startProbes(request)
+            return true
         } catch (error: Exception) {
             if (!replacing && previous != null && !destroyed) {
                 CoreController.publish(CoreController.Status.RUNNING, previous.name, "New configuration rejected; existing VPN remains active: ${error.message}")
-                return
+                return false
             }
+            stopProbes()
             backend?.close()
             backend = null
             closeTun()
             if (previous != null && previous !== request && !destroyed) {
                 try {
-                    val restored = ReflectiveLibboxBackend(this, ruleAttributions = previous.ruleAttributions)
+                    val restored = ReflectiveLibboxBackend(this, previous.ruleAttributions, previous.profileId, continueSession = true)
                     backend = restored
                     restored.start(previous.config)
+                    previousSelections.forEach { (group, member) -> restored.select(group, member) }
                     current = previous
                     CoreController.activeProfileId = previous.profileId
                     if (previousRouting.mode == RoutingMode.GLOBAL) {
@@ -110,14 +127,16 @@ class SurgeVpnService : VpnService() {
                     restored.beginAccounting()
                     CoreController.publish(CoreController.Status.RUNNING, previous.name, "Configuration activation failed; previous configuration restored.",
                         previousRouting.mode, previousRouting.globalTarget)
-                    startProbes(previous)
-                    return
+                    startProbes(previous, previousSelections)
+                    return false
                 } catch (_: Exception) { backend?.close(); backend = null; closeTun() }
             }
             current = null
+            CoreController.activeProfileId = null
             CoreController.publish(CoreController.Status.ERROR, request.name, "VPN start failed: ${error.message ?: error.javaClass.simpleName}")
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
+            return false
         }
     }
     internal fun networkChanged() {
@@ -139,7 +158,7 @@ class SurgeVpnService : VpnService() {
         CoreController.clearProxyHealth(this)
     }
 
-    private fun startProbes(request: CoreController.StartRequest) {
+    private fun startProbes(request: CoreController.StartRequest, selections: Map<String, String>) {
         val profile = request.profile ?: return
         val native = backend ?: return
         val tests = ProxyProbeSession(profile, scope, CoreController.policyVisible, native::probe, { results ->
@@ -151,7 +170,7 @@ class SurgeVpnService : VpnService() {
         if (groups.isEmpty()) return
         probeJob = scope.launch {
             val due = mutableMapOf<String, Long>()
-            val selected = groups.associate { it.name to it.members.first() }.toMutableMap()
+            val selected = groups.associate { it.name to (selections[it.name] ?: it.members.first()) }.toMutableMap()
             var generation = networkGeneration
             while (isActive) {
                 if (generation != networkGeneration) { due.clear(); generation = networkGeneration }
@@ -167,7 +186,11 @@ class SurgeVpnService : VpnService() {
                     mutation.withLock {
                         if (current === request && backend === native && networkGeneration == generation) {
                             runCatching { native.select(group.name, chosen) }
-                                .onSuccess { selected[group.name] = chosen; CoreController.log("${group.type} ${group.name}: $chosen") }
+                                .onSuccess {
+                                    selected[group.name] = chosen
+                                    liveSelections[group.name] = chosen
+                                    CoreController.log("${group.type} ${group.name}: $chosen")
+                                }
                                 .onFailure { CoreController.log("Automatic group selection failed; previous selection retained.") }
                         }
                     }
@@ -181,6 +204,7 @@ class SurgeVpnService : VpnService() {
     suspend fun select(group: String, member: String) = mutation.withLock {
         check(current?.profile?.groups?.firstOrNull { it.name == group }?.let { member in it.members } != false) { "Member is not part of group" }
         (backend ?: error("VPN is not running")).select(group, member)
+        liveSelections[group] = member
     }
     suspend fun setRoutingMode(mode: RoutingMode, target: String?) = mutation.withLock {
         val native = backend ?: error("VPN is not running")
