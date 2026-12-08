@@ -3,6 +3,7 @@ package dev.surgebridge.app.runtime
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import dev.surgebridge.core.Ipv6Mode
 import dev.surgebridge.core.Profile
 import dev.surgebridge.core.RuleAttribution
 import dev.surgebridge.core.SourceLocation
@@ -22,6 +23,7 @@ object CoreController {
     enum class Status { STOPPED, STARTING, RUNNING, STOPPING, ERROR }
     data class CoreState(val status: Status = Status.STOPPED, val profileName: String = "", val message: String = "",
         val mode: RoutingMode = RoutingMode.RULE_BASED, val globalTarget: String? = null, val reconnectRequired: Boolean = false)
+    data class FamilyStatus(val mode: Ipv6Mode = Ipv6Mode.AUTO, val dualStack: Boolean? = null, val reason: String = "")
     data class RuntimeLog(val time: Long = System.currentTimeMillis(), val message: String)
     data class ConnectionRecord(
         val id: String, val packages: List<String>, val destination: String,
@@ -46,11 +48,17 @@ object CoreController {
     }
     internal data class StartRequest(val config: String, val name: String, val profile: Profile?,
         val mode: RoutingMode = RoutingMode.RULE_BASED, val globalTarget: String? = null,
-        val ruleAttributions: Map<Int, RuleAttribution> = emptyMap(), val profileId: String? = null)
+        val ruleAttributions: Map<Int, RuleAttribution> = emptyMap(), val profileId: String? = null,
+        val ipv6Mode: Ipv6Mode = Ipv6Mode.AUTO)
     private val requests = ConcurrentHashMap<String, StartRequest>()
     private val secrets = linkedSetOf<String>()
     private val terminalColors = Regex("\u001B\\[[0-9;]*m")
     private val mutableState = MutableStateFlow(CoreState())
+    private val mutableFamilyStatus = MutableStateFlow(FamilyStatus())
+    val familyStatus = mutableFamilyStatus.asStateFlow()
+    internal fun reportFamily(service: SurgeVpnService, status: FamilyStatus) {
+        if (activeService === service) mutableFamilyStatus.value = status
+    }
     private val mutableLogs = MutableStateFlow<List<RuntimeLog>>(emptyList())
     internal val accounting = TrafficAccounting(android.os.SystemClock::elapsedRealtime)
     val trafficStats: StateFlow<TrafficStats> = accounting.stats
@@ -91,11 +99,12 @@ object CoreController {
 
     fun start(context: Context, json: String, profileName: String, profile: Profile? = null,
               mode: RoutingMode = RoutingMode.RULE_BASED, globalTarget: String? = null,
-              ruleAttributions: Map<Int, RuleAttribution> = emptyMap(), profileId: String? = null) {
+              ruleAttributions: Map<Int, RuleAttribution> = emptyMap(), profileId: String? = null,
+              ipv6Mode: Ipv6Mode = Ipv6Mode.AUTO) {
         if (state.value.status == Status.STOPPING) { log("Wait for the previous VPN service to stop."); return }
         rememberSecrets(json)
         val token = UUID.randomUUID().toString()
-        requests[token] = StartRequest(json, profileName, profile, mode, globalTarget, ruleAttributions, profileId)
+        requests[token] = StartRequest(json, profileName, profile, mode, globalTarget, ruleAttributions, profileId, ipv6Mode)
         publish(Status.STARTING, profileName)
         try {
             ContextCompat.startForegroundService(context, Intent(context, SurgeVpnService::class.java)

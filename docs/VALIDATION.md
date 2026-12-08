@@ -69,6 +69,12 @@ Pixel 9 Pro 安装包的 SHA-256 与当前构建一致。使用手机上已有�
 
 Pixel 9 Pro 已覆盖安装 0.2.0，在手机原配置的临时副本上通过同一套界面与真实请求测试。测试结束后移除了临时配置、探针和测试包，恢复原 VPN 连接与充电亮屏设置。
 
+## 自适应 IPv6（0.3.0）
+
+Pixel 9 Pro 在缺少可用 IPv6 地址的 Wi-Fi 上，以原配置和规则模式运行。系统 VPN 使用 IPv4；直接向隧道 DNS 查询时，A 返回地址，AAAA 返回 NOERROR 且记录数为零。独立 UID 的测试 App 通过原规则指定的代理收到 HTTPS 204。两轮分别冷启动抖音并在推荐流滑动三次，观察到 100 和 81 条新连接，全部走 DIRECT，分别接收 16,656,041 和 42,153,405 字节，均未出现目标为 IPv6 字面地址的连接。通过设置页从自动切为强制双栈后再恢复自动，保存的分流覆盖与测试前一致。[真机用例](../app/src/androidTest/java/dev/surgebridge/app/PixelFamilyTest.kt)
+
+Android 15 模拟器连续两轮验证了隧道实际地址族、保存失败后的回滚、运行中保留分流模式，以及选择相同地址族时复用原隧道。自动模式的双栈探测成功、连续失败后降级、恢复、切网时忽略旧结果和 NAT64 由单元测试覆盖。现场上网链路没有可用的公网 IPv6，真机验证范围包括 IPv4 自动选择和手动双栈切换。[模拟器用例](../app/src/androidTest/java/dev/surgebridge/app/TunnelFamilyReloadTest.kt) · [策略测试](../app/src/test/java/dev/surgebridge/app/runtime/FamilyPolicyTest.kt)
+
 ## 覆盖范围
 
 Android 10 真机、移动网络与 Wi-Fi 切换、长时间后台运行，以及其余 Shadowsocks 加密和混淆组合尚需单独测试。导入语义、平台适配和明确支持的配置项见[兼容清单](COMPATIBILITY.md)。

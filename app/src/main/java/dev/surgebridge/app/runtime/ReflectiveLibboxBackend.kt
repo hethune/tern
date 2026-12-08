@@ -3,13 +3,11 @@ package dev.surgebridge.app.runtime
 import android.content.Context
 import android.net.*
 import android.os.Process
-import android.os.Build
 import android.os.CancellationSignal
-import android.os.Handler
-import android.os.HandlerThread
 import android.system.OsConstants
 import dev.surgebridge.app.R
 import dev.surgebridge.core.RoutingMode
+import kotlinx.coroutines.Job
 import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
@@ -122,10 +120,8 @@ internal class ReflectiveLibboxBackend(
     private var server: Any? = null
     private var client: Any? = null
     private var logClient: Any? = null
-    @Volatile private var listener: Any? = null
-    private var callback: ConnectivityManager.NetworkCallback? = null
-    @Volatile private var underlying: Network? = null
-    private var monitorThread: HandlerThread? = null
+    private var monitorSubscription: Job? = null
+    private val underlying: Network? get() = service.physicalNetworkMonitor.network
 
     @Synchronized fun start(json: String) {
         setup(service)
@@ -329,47 +325,17 @@ internal class ReflectiveLibboxBackend(
         }
     }
     private fun startMonitor(value: Any) {
-        stopMonitor(); listener = value
-        val thread = HandlerThread("physical-network").also { it.start() }
-        monitorThread = thread
-        val handler = Handler(thread.looper)
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) { if (callback === this) updateDefault(network) }
-            override fun onLost(network: Network) { if (callback === this && underlying == network) updateDefault(null) }
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) { if (callback === this && underlying == network) updateDefault(network) }
-            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
-                if (callback === this && underlying == network) { updateDefault(network); service.networkChanged() }
-            }
+        stopMonitor()
+        monitorSubscription = service.physicalNetworkMonitor.observeNetwork { uplink ->
+            val name = uplink.properties?.interfaceName.orEmpty()
+            val index = if (name.isEmpty()) -1 else runCatching { JavaInterface.getByName(name)?.index ?: -1 }.getOrDefault(-1)
+            runCatching { invoke(value, "updateDefaultInterface", name, index, uplink.metered, false) }
+                .onFailure { CoreController.log("Native network monitor update failed") }
         }
-        callback = cb
-        val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
-        val active = connectivity.activeNetwork?.takeIf { connectivity.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true }
-        updateDefault(active)
-        // A generic LISTEN callback reports all matching networks, not the preferred
-        // physical route. Default callbacks report our VPN itself on recent Android.
-        if (Build.VERSION.SDK_INT >= 31) connectivity.registerBestMatchingNetworkCallback(request, cb, handler)
-        else connectivity.requestNetwork(request, cb, handler)
-    }
-    private fun updateDefault(best: Network?) {
-        val properties = best?.let(connectivity::getLinkProperties)
-        val name = properties?.interfaceName.orEmpty()
-        val index = if (name.isEmpty()) -1 else runCatching { JavaInterface.getByName(name)?.index ?: -1 }.getOrDefault(-1)
-        val caps = best?.let(connectivity::getNetworkCapabilities)
-        val changed = underlying != best
-        underlying = best
-        service.setUnderlyingNetworks(best?.let { arrayOf(it) })
-        listener?.let { nativeListener -> runCatching {
-            invoke(nativeListener, "updateDefaultInterface", name, index, caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false, false)
-        }.onFailure { CoreController.log("Native network monitor update failed") } }
-        if (changed) service.networkChanged()
     }
     private fun stopMonitor() {
-        listener = null
-        callback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }; callback = null
-        monitorThread?.quitSafely(); monitorThread = null
-        underlying = null
+        monitorSubscription?.cancel()
+        monitorSubscription = null
     }
     private fun interfaces(): Any {
         val values = connectivity.allNetworks.mapNotNull { network ->

@@ -5,8 +5,8 @@ object CapabilityRegistry {
     val protocols = setOf("ss", "vmess", "trojan", "http", "https", "socks5")
     val groupTypes = setOf("select", "url-test", "fallback")
     val ruleTypes = setOf("DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6", "GEOIP", "DEST-PORT", "PROTOCOL", "FINAL", "AND", "OR", "NOT", "RULE-SET", "DOMAIN-SET", "PROCESS-NAME")
-    val supportedGeneral = setOf("dns-server", "encrypted-dns-server", "loglevel", "internet-test-url", "proxy-test-url", "test-timeout")
-    val adaptedGeneral = setOf("skip-proxy", "ipv6", "ipv6-vif")
+    val supportedGeneral = setOf("dns-server", "encrypted-dns-server", "loglevel", "internet-test-url", "proxy-test-url", "test-timeout", "ipv6-vif")
+    val adaptedGeneral = setOf("skip-proxy", "ipv6")
     val groupOptions = setOf("policy-path", "include-all-proxies", "include-other-group", "policy-regex-filter", "update-interval", "interval", "tolerance", "timeout", "evaluate-before-use", "no-alert", "url")
 
     fun validate(profile: Profile, requireResolved: Boolean = true): List<Diagnostic> {
@@ -42,8 +42,11 @@ object CapabilityRegistry {
             }
             groups.keys.forEach { visit(it, emptySet()) }
         }
-        profile.general.forEach { (key, _) ->
+        profile.general.forEach { (key, value) ->
             when {
+                key == "ipv6-vif" && parseIpv6Vif(value) == null -> error("INVALID_GENERAL", "ipv6-vif must be disabled, off, auto or always")
+                key == "ipv6" && !value.equals("true", true) && !value.equals("false", true) -> error("INVALID_GENERAL", "ipv6 must be true or false")
+                key == "ipv6" -> warning("PLATFORM_GENERAL", "Surge's ipv6 DNS preference is not applied. Tern uses ipv6-vif for the Android tunnel and its client DNS.")
                 key in adaptedGeneral -> warning("PLATFORM_GENERAL", "'$key' is not a routing override; Android uses its VPN capture policy")
                 key !in supportedGeneral -> error("UNSUPPORTED_GENERAL", "General option '$key' is not supported")
             }

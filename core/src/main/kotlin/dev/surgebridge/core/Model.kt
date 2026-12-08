@@ -54,7 +54,8 @@ data class RuntimeOverrides(
     val credentials: Map<String, Map<String, String>> = emptyMap(),
     val mode: RoutingMode = RoutingMode.RULE_BASED,
     val globalTarget: String? = null,
-    val domains: List<DomainOverride> = emptyList()
+    val domains: List<DomainOverride> = emptyList(),
+    val ipv6Mode: Ipv6Mode? = null
 )
 /** Zero-based native terminal rule index is the key in CompileResult.ruleAttributions. */
 data class RuleAttribution(val description: String, val policy: String, val location: SourceLocation? = null, val hidePolicy: Boolean = false)

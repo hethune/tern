@@ -109,7 +109,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             persist = true, rejectErrors = reference in current.resources && mutable.value.compiled != null)
     }
     fun setAppPolicy(packageName: String, policy: String?, expectedProfileId: String? = screen.value.selected?.id,
-                     onApplied: () -> Unit = {}) = editRules(expectedProfileId, onApplied) { overrides ->
+                     onApplied: () -> Unit = {}) = editOverrides(expectedProfileId, onApplied) { overrides ->
         val apps = mutable.value.apps
         val target = apps.firstOrNull { it.packageName == packageName }
             ?: throw RuleEditError("找不到此应用，请重新搜索。")
@@ -119,16 +119,20 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setDomainPolicy(host: String, suffix: Boolean, policy: String?, expectedProfileId: String,
-                        onApplied: () -> Unit = {}) = editRules(expectedProfileId, onApplied) { overrides ->
+                        onApplied: () -> Unit = {}) = editOverrides(expectedProfileId, onApplied) { overrides ->
         overrides.withDomainPolicy(host, suffix, policy)
     }
 
     private class RuleEditError(message: String) : Exception(message)
 
-    private fun editRules(expectedId: String?, onApplied: () -> Unit, update: (RuntimeOverrides) -> RuntimeOverrides) = work {
+    fun setIpv6Mode(expectedId: String, mode: Ipv6Mode?) =
+        editOverrides(expectedId, familyOnly = true) { it.copy(ipv6Mode = mode) }
+
+    private fun editOverrides(expectedId: String?, onApplied: () -> Unit = {}, familyOnly: Boolean = false, update: (RuntimeOverrides) -> RuntimeOverrides) = work {
+        val label = if (familyOnly) "IPv6 设置" else "规则"
         val state = mutable.value
         val selected = state.selected?.takeIf { it.id == expectedId }
-            ?: throw RuleEditError("配置已切换，请重新选择要修改的规则。")
+            ?: throw RuleEditError("配置已切换，请重新打开设置。")
         val liveState = runtime.value
         val status = liveState.status
         if (status == CoreController.Status.STARTING || status == CoreController.Status.STOPPING)
@@ -157,7 +161,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                 withContext(Dispatchers.Main.immediate) { onApplied() }
             } else {
                 mutable.value = state.copy(candidateDiagnostics = candidate.diagnostics,
-                    message = "规则未保存，请检查出口是否仍存在，并查看配置兼容报告。")
+                    message = "${label}未保存，请查看配置兼容报告。")
             }
             return@work
         }
@@ -170,13 +174,13 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         val compiled = if (liveProfile == candidate.profile && liveOverrides == storedOverrides) candidate.compiled
             else ProfileCompiler().compile(liveProfile, liveOverrides)
         val config = prepareGeoip(compiled.json ?: throw RuleEditError("当前连接的配置不支持这个出口。"), selected.id)
-        if (CoreController.checkConfig(app, config).isFailure) throw RuleEditError("内核校验失败，规则未保存。")
+        if (CoreController.checkConfig(app, config).isFailure) throw RuleEditError("内核校验失败，${label}未保存。")
         if (running) {
             val request = CoreController.StartRequest(config, selected.name, liveProfile, liveOverrides.mode,
-                liveOverrides.globalTarget, compiled.ruleAttributions, selected.id)
-            if (!requireNotNull(service).applyRules(request, commit)) {
+                liveOverrides.globalTarget, compiled.ruleAttributions, selected.id, liveProfile.effectiveIpv6Mode(liveOverrides))
+            if (!requireNotNull(service).applyRules(request, familyOnly, commit)) {
                 throw RuleEditError(if (runtime.value.status == CoreController.Status.RUNNING)
-                    "规则应用失败，原配置正在运行。" else "规则应用失败，VPN 已停止。")
+                    "${label}应用失败，原配置正在运行。" else "${label}应用失败，VPN 已停止。")
             }
         } else {
             if (runtime.value.status != status) throw RuleEditError("连接状态已改变，请重试。")
@@ -185,9 +189,9 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         val displayed = candidate.saved.copy(overrides = liveOverrides)
         show(candidate.copy(saved = displayed, profile = liveProfile, compiled = compiled), refreshList = true)
         val message = when {
-            liveOverrides.mode != RoutingMode.RULE_BASED -> "规则已保存，切回规则分流后生效。"
-            running -> "规则已应用。"
-            else -> "规则已保存，下次连接时生效。"
+            !familyOnly && liveOverrides.mode != RoutingMode.RULE_BASED -> "规则已保存，切回规则分流后生效。"
+            running -> "${label}已应用。"
+            else -> "${label}已保存，下次连接时生效。"
         }
         mutable.value = mutable.value.copy(message = if (running && liveOverrides.mode != storedOverrides.mode)
             "$message 更新后的配置将在下次连接时使用规则分流。" else message)
@@ -243,7 +247,8 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             return@work
         }
         CoreController.start(app, config, selected.name, s.profile, mode = selected.overrides.mode,
-            globalTarget = selected.overrides.globalTarget, ruleAttributions = s.ruleAttributions, profileId = selected.id)
+            globalTarget = selected.overrides.globalTarget, ruleAttributions = s.ruleAttributions, profileId = selected.id,
+            ipv6Mode = requireNotNull(s.profile).effectiveIpv6Mode(selected.overrides))
     }
     fun disconnect() { CoreController.stop(app) }
     fun closeConnections() = work { CoreController.closeConnections().getOrThrow() }

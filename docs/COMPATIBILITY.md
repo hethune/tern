@@ -61,7 +61,10 @@ IP-CIDR 和 GEOIP 可在匹配期间解析目的域名。若最终策略组选�
 - `[Host]` 的显式映射先于通用上游竞速；内部地址解析不指定固定默认服务器，以便继续使用这些映射和 DNS 规则。
 - `[Host]` 支持精确域名的静态 IP 映射，以及精确域名或 `*.suffix` 的 `server:` 映射。静态通配符映射和其他通配符模式暂不支持。
 - 普通 DNS 通过 VPN 接管，Fake-IP 保存域名关联。独立加密 DNS 等无法恢复域名的连接依赖 App、IP 或 FINAL 路由，不承诺域名规则必然命中。
-- `skip-proxy` 是系统代理选项，导入时提示，绝不转成高优先级直连。`ipv6/ipv6-vif` 不能控制 Android 系统代理；应用使用 Android VPN 的双栈捕获策略。
+- `skip-proxy` 是系统代理选项，导入时提示。
+- `ipv6-vif = disabled`（旧写法 `off`）使用 IPv4 隧道，`auto` 按当前底层网络选择，`always` 使用双栈隧道。省略时 Tern 默认自动判断。App 中为此配置选择的隧道模式优先，选择「跟随配置」即可恢复文件的设置。详见 [Surge General 配置说明](https://manual.nssurge.com/profile/general.html)。
+- IPv4 隧道只向 Android 提供 IPv4 地址。通过隧道接管的普通 DNS 对 A 查询继续分配 Fake-IP，对 AAAA 查询返回成功、零条记录。切换隧道模式时保留 Fake-IP 地址池与路由规则。代理端点继续使用配置中的真实 DNS 上游。
+- `ipv6 = true/false` 是 Surge 的域名解析偏好。Tern 校验该字段并在导入时提示平台差异，隧道模式由 `ipv6-vif` 和 App 内选择决定。
 - GEOIP 数据来源和版本与 Surge 可能不同；数据库来源一致前不能承诺每个 IP 的结果一致。
 
 ## 明确不执行的章节

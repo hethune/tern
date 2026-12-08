@@ -156,8 +156,18 @@ class MainActivity : ComponentActivity() {
                             Text((if (state.selected?.id == saved.id) "✓ " else "") + saved.name)
                         }
                     }
-                    if (state.selected != null) {
-                        if (connected) item { Text("断开 VPN 后可修改配置。", style = MaterialTheme.typography.bodySmall) }
+                    val selected = state.selected
+                    if (selected != null) {
+                        state.profile?.let { profile ->
+                            item(key = "ipv6-" + selected.id) {
+                                val fromProfile = profile.effectiveIpv6Mode(selected.overrides.copy(ipv6Mode = null))
+                                Ipv6Setting(selected.overrides.ipv6Mode, fromProfile, !state.busy &&
+                                    runtime.status !in listOf(CoreController.Status.STARTING, CoreController.Status.STOPPING)) {
+                                    vm.setIpv6Mode(selected.id, it)
+                                }
+                            }
+                        }
+                        if (connected) item { Text("断开 VPN 后可更换配置或刷新资源。", style = MaterialTheme.typography.bodySmall) }
                         state.profile?.let { profile ->
                             item { Text("${profile.proxies.size} 个节点 · ${profile.groups.size} 个策略组 · ${profile.rules.size} 条规则",
                                 style = MaterialTheme.typography.bodyMedium) }
@@ -193,6 +203,41 @@ class MainActivity : ComponentActivity() {
         Column { Text("输入配置中的原始引用路径，再选择对应文件。")
             OutlinedTextField(value = resourceReference, onValueChange = { resourceReference = it }, label = { Text("例如 rules/proxy.list") }) }
     }, confirmButton = { TextButton(enabled = resourceReference.isNotBlank(), onClick = { resourceDialog = false; resourcePicker.launch(arrayOf("*/*")) }) { Text("选择文件") } }, dismissButton = { TextButton(onClick = { resourceDialog = false }) { Text("取消") } })
+}
+
+private val Ipv6Mode.label: String get() = when (this) {
+    Ipv6Mode.AUTO -> "自动"
+    Ipv6Mode.IPV4_ONLY -> "仅 IPv4"
+    Ipv6Mode.DUAL_STACK -> "强制双栈"
+}
+
+@Composable private fun Ipv6Setting(selected: Ipv6Mode?, fromProfile: Ipv6Mode, enabled: Boolean, onSelect: (Ipv6Mode?) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("IPv6 模式", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+        Box {
+            OutlinedButton(onClick = { expanded = true }, enabled = enabled) {
+                Text(selected?.label ?: "跟随配置 · ${fromProfile.label}")
+            }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                (listOf(null) + Ipv6Mode.entries).forEach { option ->
+                    DropdownMenuItem(text = { Text(option?.label ?: "跟随配置 · ${fromProfile.label}") }, onClick = {
+                        expanded = false
+                        if (option != selected) onSelect(option)
+                    })
+                }
+            }
+        }
+    }
+}
+
+@Composable private fun ActiveFamilySummary() {
+    val family by CoreController.familyStatus.collectAsStateWithLifecycle()
+    val actual = family.dualStack ?: return
+    Text("IPv6 模式 · ${family.mode.label}　隧道 · ${if (actual) "双栈" else "仅 IPv4"}",
+        style = MaterialTheme.typography.bodyMedium)
+    if (family.reason.isNotBlank()) Text(family.reason, style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable private fun HomePage(
@@ -236,6 +281,7 @@ class MainActivity : ComponentActivity() {
                 if (state.selected == null && state.candidateDiagnostics.isNotEmpty()) {
                     TextButton(onClick = onProfiles) { Text("查看兼容报告") }
                 }
+                if (status == CoreController.Status.RUNNING) ActiveFamilySummary()
                 if (runtime.message.isNotEmpty()) Text(runtime.message, color = MaterialTheme.colorScheme.error)
             }
             if (profile != null) item { PolicyModeSwitch(state, runtime, vm) }
