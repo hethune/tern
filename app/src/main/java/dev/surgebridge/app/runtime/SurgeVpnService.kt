@@ -107,7 +107,7 @@ class SurgeVpnService : VpnService() {
         CoreController.reportFamily(this, value)
     }
 
-    private fun activate(request: CoreController.StartRequest, continueSession: Boolean = false, commit: (() -> Unit)? = null): Boolean {
+    private suspend fun activate(request: CoreController.StartRequest, continueSession: Boolean = false, commit: (() -> Unit)? = null): Boolean {
         if (!serving) return false
         val previous = current
         val previousFamily = currentFamily
@@ -131,6 +131,7 @@ class SurgeVpnService : VpnService() {
             ReflectiveLibboxBackend.checkConfig(this, json)
             check(serving) { "Service has stopped" }
             replacing = true
+            if (previous != null) CoreController.publish(CoreController.Status.STARTING, request.name)
             stopProbes()
             backend?.close()
             backend = null
@@ -138,15 +139,17 @@ class SurgeVpnService : VpnService() {
             publishFamily(CoreController.FamilyStatus(request.ipv6Mode, reason = "正在建立隧道"))
             val next = ReflectiveLibboxBackend(this, request.ruleAttributions, request.profileId, continueSession)
             backend = next
+            val started = android.os.SystemClock.elapsedRealtime()
             next.start(json)
+            CoreController.log("内核启动 ${android.os.SystemClock.elapsedRealtime() - started}ms")
             if (continueSession) {
                 restoreRouting(next, request, previousSelections)
             } else {
                 check(next.confirmedMode() == request.mode) { "Unexpected initial routing mode" }
             }
+            next.awaitReady(decision.dualStack) { serving && backend === next }
             check(serving) { "Service stopped during activation" }
             next.beginAccounting()
-            startProbes(request, if (continueSession) previousSelections else emptyMap())
             commit?.invoke()
             if (!continueSession) liveSelections.clear()
             current = request
@@ -154,6 +157,7 @@ class SurgeVpnService : VpnService() {
             publishFamily(family)
             CoreController.log("隧道地址族：${if (decision.dualStack) "IPv4 + IPv6" else "IPv4"} · ${decision.reason}")
             CoreController.publish(CoreController.Status.RUNNING, request.name, mode = request.mode, globalTarget = request.globalTarget)
+            startProbes(request, if (continueSession) previousSelections else emptyMap())
             return true
         } catch (error: Exception) {
             if (!serving) return false // Shutdown owns final cleanup.
@@ -173,12 +177,15 @@ class SurgeVpnService : VpnService() {
                     backend = restored
                     restored.start(applyTunnelFamily(previous.config, previousFamily.dualStack))
                     restoreRouting(restored, previous.copy(mode = previousRouting.mode, globalTarget = previousRouting.globalTarget), previousSelections)
+                    restored.awaitReady(previousFamily.dualStack) { serving && backend === restored }
                     check(serving) { "Service stopped during recovery" }
                     current = previous
                     CoreController.activeProfileId = previous.profileId
                     restored.beginAccounting()
                     publishFamily(previousFamily.copy(reason = "新设置未生效，已恢复原有隧道"))
-                    CoreController.publish(CoreController.Status.RUNNING, previous.name, "Configuration activation failed; previous configuration restored.",
+                    val reason = if (error is TunnelReadinessTimeout) "${error.message}，已恢复原有隧道。" else
+                        "Configuration activation failed; previous configuration restored."
+                    CoreController.publish(CoreController.Status.RUNNING, previous.name, reason,
                         previousRouting.mode, previousRouting.globalTarget)
                     startProbes(previous, previousSelections)
                     return false
@@ -205,7 +212,12 @@ class SurgeVpnService : VpnService() {
     internal fun networkChanged() {
         scope.launch {
             mutation.withLock {
-                networkGeneration++
+                // The initial snapshot was already used to construct this engine. Coalesce
+                // callbacks queued while activation held the mutex, including old generations.
+                val latest = physicalNetworkMonitor.generation
+                if (!serving || latest == networkGeneration) return@withLock
+                networkGeneration = latest
+                CoreController.log("底层网络更新 · 代次 $latest")
                 backend?.resetProbeNetwork()
                 probes?.invalidate()
             }
@@ -224,11 +236,12 @@ class SurgeVpnService : VpnService() {
     private fun startProbes(request: CoreController.StartRequest, selections: Map<String, String>) {
         val profile = request.profile ?: return
         val native = backend ?: return
+        networkGeneration = physicalNetworkMonitor.generation
         val tests = ProxyProbeSession(profile, scope, CoreController.policyVisible, native::probe, { results ->
             CoreController.reportProxyHealth(this, results)
         })
         probes = tests
-        tests.start()
+        tests.start(dashboardDelayMs = 1_500L)
         val groups = profile.groups.filter { it.type == "fallback" || it.type == "url-test" }
         if (groups.isEmpty()) return
         probeJob = scope.launch {

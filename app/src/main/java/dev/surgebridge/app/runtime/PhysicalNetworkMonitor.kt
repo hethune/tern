@@ -49,6 +49,8 @@ internal class PhysicalNetworkMonitor(private val service: SurgeVpnService, priv
     val family: StateFlow<FamilyDecision> get() = state
     val network: Network? get() = uplink.value.network
 
+    @Volatile var generation = 0L
+        private set
     private var mode = Ipv6Mode.AUTO
     private var callback: ConnectivityManager.NetworkCallback? = null
     private var thread: HandlerThread? = null
@@ -110,6 +112,12 @@ internal class PhysicalNetworkMonitor(private val service: SurgeVpnService, priv
     private fun update(next: PhysicalUplink, immediate: Boolean = false) {
         val old = uplink.value
         if (next == old) return
+        val changed = old.network != next.network || old.properties?.interfaceName != next.properties?.interfaceName ||
+            old.properties?.dnsServers != next.properties?.dnsServers ||
+            old.properties?.linkAddresses != next.properties?.linkAddresses || old.properties?.routes != next.properties?.routes ||
+            old.properties?.privateDnsServerName != next.properties?.privateDnsServerName ||
+            old.properties?.isPrivateDnsActive != next.properties?.isPrivateDnsActive
+        if (changed) generation++
         uplink.value = next
         if (old.network != next.network) {
             // A callback can race Android revoking or replacing this VPN.
@@ -120,7 +128,7 @@ internal class PhysicalNetworkMonitor(private val service: SurgeVpnService, priv
             }
         }
         if (old.network != next.network || old.properties != next.properties) {
-            service.networkChanged()
+            if (changed) service.networkChanged()
             evaluate(immediate)
         }
     }

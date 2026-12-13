@@ -67,9 +67,11 @@ internal class ProxyProbeSession(
     private val network = MutableStateFlow(0L)
     private var dashboard = physical.keys.associateWith { ProxyHealth(endpoint(settings.getValue(it).url)) }
 
-    fun start() {
+    fun start(dashboardDelayMs: Long = 0) {
         synchronized(this) { publish(dashboard) }
         scope.launch {
+            // Only the background sweep waits. Group selection and user retests remain immediate.
+            delay(dashboardDelayMs)
             combine(visible, network) { shown, generation -> shown to generation }.collectLatest { (shown, _) ->
                 if (shown) while (currentCoroutineContext().isActive) {
                     sweep(FRESH_MS)

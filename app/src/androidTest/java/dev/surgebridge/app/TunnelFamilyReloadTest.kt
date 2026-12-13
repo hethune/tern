@@ -22,6 +22,50 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class TunnelFamilyReloadTest {
+    @Test fun unusableLocalDnsCannotPublishRunningOrCommitAndStopCancelsReadiness() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        assumeTrue(UiDevice.getInstance(inst).executeShellCommand("getprop ro.kernel.qemu").trim() == "1")
+        val app = inst.targetContext
+        check(VpnService.prepare(app) == null)
+        val profile = ProfileParser().parse("[Rule]\nFINAL,DIRECT", "readiness-test").profile
+        val good = requireNotNull(ProfileCompiler().compile(profile).json)
+        val invalid = JSONObject(good).apply {
+            val dns = getJSONObject("dns")
+            val rules = dns.getJSONArray("rules")
+            rules.put(0, JSONObject().put("query_type", "A").put("action", "predefined").put("rcode", "NOERROR"))
+        }.toString()
+        fun start(json: String) = CoreController.start(app, json, "readiness", profile,
+            profileId = "readiness", ipv6Mode = Ipv6Mode.IPV4_ONLY)
+        fun stop() {
+            CoreController.stop(app)
+            awaitUsage("stop during startup") { CoreController.state.value.status == CoreController.Status.STOPPED }
+        }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            try {
+                start(invalid)
+                awaitUsage("TUN before DNS readiness") { CoreController.activeService?.tunDescriptor != null }
+                check(CoreController.state.value.status == CoreController.Status.STARTING)
+                stop()
+                start(invalid)
+                awaitUsage("DNS readiness timeout") {
+                    val state = CoreController.state.value
+                    check(state.status != CoreController.Status.RUNNING)
+                    state.status == CoreController.Status.ERROR && CoreController.activeService == null
+                }
+                check("DNS" in CoreController.state.value.message) { CoreController.state.value.message }
+                start(good)
+                awaitUsage("reconnect") { CoreController.state.value.status == CoreController.Status.RUNNING }
+                val service = requireNotNull(CoreController.activeService)
+                var committed = false
+                val candidate = CoreController.StartRequest(invalid, "readiness", profile,
+                    profileId = "readiness", ipv6Mode = Ipv6Mode.IPV4_ONLY)
+                runBlocking { check(!service.applyRules(candidate) { committed = true }) }
+                check(!committed && CoreController.state.value.status == CoreController.Status.RUNNING)
+                check("DNS" in CoreController.state.value.message)
+            } finally { stop() }
+        }
+    }
+
     @Test fun reloadsKeepRoutingAndRollbackRestoresTheActualTunnel() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext

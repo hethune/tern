@@ -329,6 +329,13 @@ internal class ReflectiveLibboxBackend(
             else -> error("Unsupported system DNS operation: $method")
         }
     }
+    @Volatile private var tunnelDns: java.net.InetAddress? = null
+
+    suspend fun awaitReady(dual: Boolean, serving: () -> Boolean) {
+        TunnelReadiness(connectivity).await(checkNotNull(tunnelDns) { "隧道未提供 IPv4 DNS" }, dual,
+            { service.physicalNetworkMonitor.generation }, serving)
+    }
+
     private fun openTun(options: Any): Int {
         check(VpnService.prepare(service) == null) { "VPN permission was revoked" }
         val builder = service.Builder().setSession(service.getString(R.string.app_name)).setMtu((get(options, "MTU") as Number).toInt()).setMetered(false)
@@ -336,7 +343,9 @@ internal class ReflectiveLibboxBackend(
             builder.addAddress(invoke(prefix, "address") as String, (invoke(prefix, "prefix") as Number).toInt())
         } }
         check(get(options, "AutoRoute") == true) { "TUN auto routing is required" }
-        iterate(get(options, "DNSServerAddress")).forEach { builder.addDnsServer(it as String) }
+        val servers = iterate(get(options, "DNSServerAddress")).map { InetAddresses.parseNumericAddress(it as String) }
+        servers.forEach { builder.addDnsServer(it) }
+        tunnelDns = servers.firstOrNull { it is java.net.Inet4Address }
         // libbox computes route exclusions as disjoint ranges, works on API 29 as well.
         listOf("Inet4RouteRange", "Inet6RouteRange").forEach { field -> iterate(get(options, field)).forEach { prefix ->
             builder.addRoute(invoke(prefix, "address") as String, (invoke(prefix, "prefix") as Number).toInt())

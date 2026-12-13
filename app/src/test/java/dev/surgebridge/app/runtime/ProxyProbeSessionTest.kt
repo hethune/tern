@@ -25,6 +25,21 @@ class ProxyProbeSessionTest {
         }
     )
 
+    @Test fun dashboardGracePeriodDoesNotBlockGroupOrManualTests() = runBlocking {
+        val calls = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val tests = ProxyProbeSession(profile, CoroutineScope(Dispatchers.IO), MutableStateFlow(true),
+            { name, _, _ -> calls.add(name); 10L }, {})
+        try {
+            tests.start(dashboardDelayMs = 60_000)
+            tests.retest("p1")
+            withTimeout(2_000) {
+                tests.test("p2", 0).await()
+                while ("p1" !in calls) delay(5)
+            }
+            assertEquals(setOf("p1", "p2"), calls)
+        } finally { tests.close() }
+    }
+
     @Test fun equivalentTestsShareTheBoundedProbeAndNodeSettings() = runBlocking {
         val active = AtomicInteger()
         val maximum = AtomicInteger()
