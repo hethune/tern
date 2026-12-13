@@ -90,44 +90,7 @@ class ProfileCompiler {
                 rules.add(withAction(obj(field to listOf(rule.host)), rule.policy))
                 attributions[rules.lastIndex] = RuleAttribution("自定义 · $type,${rule.host}", rule.policy)
             }
-            for (rule in profile.rules) {
-                if (contains(rule.condition, setOf("PROCESS-NAME", "USER-AGENT", "URL-REGEX"))) {
-                    warn("INACTIVE_PLATFORM_RULE", "Rule requires manual Android App binding or unsupported HTTP inspection; it is not active.", rule.location)
-                    continue
-                }
-                rule.options.filter { it != "no-resolve" }.forEach { issue("UNSUPPORTED_RULE_OPTION", "Unsupported rule option: $it", rule.location) }
-                if (!rule.options.contains("no-resolve")) {
-                    val guard = evaluation(rule.condition, location = rule.location).needsResolution
-                    if (guard != Never) {
-                        val resolve = when (guard) {
-                            Always -> JsonObject()
-                            else -> guard.json()
-                        }
-                        // Do not name a server: internal resolution must honor [Host] DNS mappings.
-                        resolve.addProperty("action", "resolve")
-                        rules.add(resolve)
-                        sources[(rules.size - 1).toString()] = rule.location
-                    }
-                }
-                // Entries of a top-level rule set share one resolution guard and policy.
-                // Emit each entry separately so the native decision identifies its source line.
-                fun emitTerminal(c: Condition) {
-                    if (c.expandedSet) {
-                        c.children.forEach(::emitTerminal)
-                        return
-                    }
-                    val location = c.source ?: rule.location
-                    val matcher = condition(c, location) ?: return
-                    // libbox discovers its mode names from matchers.
-                    if (c.type == "FINAL") matcher.addProperty("clash_mode", RoutingMode.RULE_BASED.nativeName)
-                    rules.add(withAction(matcher, rule.policy))
-                    sources[rules.lastIndex.toString()] = location
-                    val modifiers = (rule.options + if (rule.condition.noResolve || c.noResolve) listOf("no-resolve") else emptyList()).distinct()
-                    val description = (listOf(c.expression()) + modifiers).joinToString(",")
-                    attributions[rules.lastIndex] = RuleAttribution(description, rule.policy, location)
-                }
-                emitTerminal(rule.condition)
-            }
+            appendProfileRules(rules)
             val ruleSets = countries.map { country -> obj("type" to "local", "tag" to "geoip-$country", "format" to "binary", "path" to "geoip/geoip-$country.srs") }
             val dnsRules = mutableListOf<JsonObject>()
             // Only queries from the TUN get fake addresses. Internal endpoint / routing resolution uses real servers.
@@ -151,6 +114,83 @@ class ProfileCompiler {
             )
             // No implicit final route: an explicit FINAL rule is required and emitted as a terminal rule.
             return CompileResult(if (diagnostics.any { it.severity == Severity.ERROR }) null else GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create().toJson(root), diagnostics.distinct(), sources, attributions)
+        }
+
+        private class DomainBatch(val suffix: Boolean, val policy: String, val modifiers: List<String>) {
+            val entries = linkedMapOf<String, IndexedValue<RuleAttribution>>()
+        }
+
+        private fun appendProfileRules(rules: MutableList<JsonObject>) {
+            var pending: DomainBatch? = null
+            fun flushDomains() {
+                val batch = pending ?: return
+                pending = null
+                val field = if (batch.suffix) "domain_suffix" else "domain"
+                rules.add(withAction(obj(field to batch.entries.keys), batch.policy))
+                val first = batch.entries.values.first().value
+                sources[rules.lastIndex.toString()] = checkNotNull(first.location)
+                attributions[rules.lastIndex] = if (batch.entries.size == 1) first else RuleAttribution(
+                    if (batch.suffix) "DOMAIN-SUFFIX" else "DOMAIN", batch.policy,
+                    domains = batch.entries, matchSuffix = batch.suffix
+                )
+            }
+
+            var resolved = false
+            val addressConditions = setOf("IP-CIDR", "IP-CIDR6", "GEOIP")
+            for (rule in profile.rules) {
+                if (contains(rule.condition, setOf("PROCESS-NAME", "USER-AGENT", "URL-REGEX"))) {
+                    flushDomains()
+                    warn("INACTIVE_PLATFORM_RULE", "Rule requires manual Android App binding or unsupported HTTP inspection; it is not active.", rule.location)
+                    continue
+                }
+                rule.options.filter { it != "no-resolve" }.forEach { issue("UNSUPPORTED_RULE_OPTION", "Unsupported rule option: $it", rule.location) }
+                if (!resolved && "no-resolve" !in rule.options && contains(rule.condition, addressConditions)) {
+                    val guard = evaluation(rule.condition, location = rule.location).needsResolution
+                    if (guard != Never) {
+                        flushDomains()
+                        // Only an unconditional lookup guarantees addresses on every path
+                        // reaching a later rule. Terminal actions never rewrite the destination.
+                        resolved = guard == Always
+                        val resolve = guard.json()
+                        // Do not name a server: internal resolution must honor [Host] DNS mappings.
+                        resolve.addProperty("action", "resolve")
+                        rules.add(resolve)
+                        sources[(rules.size - 1).toString()] = rule.location
+                    }
+                }
+                // Entries of a top-level rule set share one resolution guard and policy.
+                fun emitTerminal(c: Condition) {
+                    if (c.expandedSet) {
+                        c.children.forEach(::emitTerminal)
+                        return
+                    }
+                    val location = c.source ?: rule.location
+                    val modifiers = (rule.options + if (rule.condition.noResolve || c.noResolve) listOf("no-resolve") else emptyList()).distinct()
+                    val description = (listOf(c.expression()) + modifiers).joinToString(",")
+                    val entry = RuleAttribution(description, rule.policy, location)
+                    if (c.type == "DOMAIN" || c.type == "DOMAIN-SUFFIX") {
+                        val suffix = c.type == "DOMAIN-SUFFIX"
+                        val batch = pending
+                        if (batch == null || batch.suffix != suffix || batch.policy != rule.policy || batch.modifiers != modifiers) {
+                            flushDomains()
+                            pending = DomainBatch(suffix, rule.policy, modifiers)
+                        }
+                        val host = domain(if (suffix) c.value.removePrefix(".") else c.value, location)
+                        val entries = checkNotNull(pending).entries
+                        entries.putIfAbsent(host, IndexedValue(entries.size, entry))
+                        return
+                    }
+                    flushDomains()
+                    val matcher = condition(c, location) ?: return
+                    // libbox discovers its mode names from matchers.
+                    if (c.type == "FINAL") matcher.addProperty("clash_mode", RoutingMode.RULE_BASED.nativeName)
+                    rules.add(withAction(matcher, rule.policy))
+                    sources[rules.lastIndex.toString()] = location
+                    attributions[rules.lastIndex] = entry
+                }
+                emitTerminal(rule.condition)
+            }
+            flushDomains()
         }
 
         private fun validateReferences() {

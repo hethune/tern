@@ -10,6 +10,7 @@ import androidx.test.uiautomator.By
 import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
+import dev.surgebridge.app.data.ProfileStore
 import dev.surgebridge.app.runtime.CoreController
 import dev.surgebridge.core.RoutingMode
 import dev.surgebridge.app.runtime.ProbeStatus
@@ -54,6 +55,9 @@ class DeviceSmokeTest {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 lateinit var model: BridgeViewModel
                 scenario.onActivity { model = ViewModelProvider(it)[BridgeViewModel::class.java] }
+                waitUntil("home ready before app scan") { !model.screen.value.busy }
+                check(model.screen.value.apps.isEmpty())
+                scenario.onActivity { model.loadApps() }
                 waitUntil("installed probe apps") { !model.screen.value.busy && model.screen.value.apps.any { it.packageName == alpha } && model.screen.value.apps.any { it.packageName == beta } }
                 val alphaUid = model.screen.value.apps.first { it.packageName == alpha }.uid
                 val betaUid = model.screen.value.apps.first { it.packageName == beta }.uid
@@ -159,7 +163,10 @@ class DeviceSmokeTest {
                 val last = CoreController.trafficStats.value
                 assertTrue(last.hasSession && !last.running && last.partialBoot && last.sessionDownload > 0)
                 val second = model.screen.value.selected!!.copy(id = java.util.UUID.randomUUID().toString(), name = "second-$sourceName")
-                dev.surgebridge.app.data.ProfileStore(app).save(second)
+                val store = ProfileStore(app)
+                store.save(second)
+                assertEquals(importedId, store.initial(null)?.id)
+                assertEquals(second.id, store.initial(second.id)?.id)
                 secondId = second.id
                 runBlocking {
                     model.chooseProfile(second.id).join()
@@ -167,11 +174,17 @@ class DeviceSmokeTest {
                     model.setAppPolicy(alpha, "Controlled SS").join()
                     model.setAppPolicy(beta, "REJECT").join()
                 }
+                assertEquals(second.id, store.initial(null)?.id)
+                val latest = store.read(second.id)
+                val refreshed = latest.copy(text = latest.text + "\n# newer saved revision")
+                check(store.compareAndSave(latest, refreshed))
                 foregroundApp()
                 runBlocking {
                     model.connect().join()
                 }
                 awaitConnected()
+                assertEquals(refreshed.text, model.screen.value.selected?.text)
+                checks.put(JSONObject().put("check", "lazy_inventory_selection_and_reconnect").put("passed", true))
                 awaitUsage("new session preserves reboot totals") {
                     val now = CoreController.trafficStats.value
                     now.running && now.sessionDownload < last.sessionDownload && now.bootDownload >= last.bootDownload
@@ -186,6 +199,18 @@ class DeviceSmokeTest {
 
                 model.disconnect()
                 awaitStopped()
+                if (app.assets.list("geoip").orEmpty().contains("geoip-us.srs")) {
+                    val assets = GeoipAssets(app)
+                    val cached = assets.materialize("geoip-us.srs")
+                    val original = cached.readBytes()
+                    val timestamp = cached.lastModified() - 60_000
+                    check(cached.setLastModified(timestamp))
+                    val stored = cached.lastModified()
+                    assertEquals(stored, assets.materialize(cached.name).lastModified())
+                    cached.writeBytes(byteArrayOf(0))
+                    assertArrayEquals(original, assets.materialize(cached.name).readBytes())
+                    checks.put(JSONObject().put("check", "geoip_reuse_and_repair").put("passed", true))
+                }
                 probe(runId, "after-stop", beta, "http://10.0.2.2:$httpPort/probe/$runId", true, checks)
                 report.put("passed", true)
             }

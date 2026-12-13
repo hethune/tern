@@ -120,7 +120,7 @@ mkdir -p "$GOPATH/pkg/gomobile"
     -target=android/arm64,android/amd64 -androidapi=29 \
     -javapkg=io.nekohasekai -libname=box -trimpath -buildvcs=false \
     -tags=with_gvisor,with_clash_api,with_utls,with_quic,badlinkname,tfogo_checklinkname0 \
-    -ldflags="-checklinkname=0 -X github.com/sagernet/sing-box/constant.Version=$VERSION -extldflags=-Wl,-z,max-page-size=16384" \
+    -ldflags="-s -w -checklinkname=0 -X github.com/sagernet/sing-box/constant.Version=$VERSION -extldflags=-Wl,-z,max-page-size=16384" \
     ./experimental/libbox
 # Verify architecture, Android 16 KB compatibility, and the actual Java bridge before promotion.
 python3 "$ROOT/scripts/verify-libbox.py" "$BUILD_DIR/libbox.aar"

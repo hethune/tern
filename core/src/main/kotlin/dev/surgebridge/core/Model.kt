@@ -58,7 +58,27 @@ data class RuntimeOverrides(
     val ipv6Mode: Ipv6Mode? = null
 )
 /** Zero-based native terminal rule index is the key in CompileResult.ruleAttributions. */
-data class RuleAttribution(val description: String, val policy: String, val location: SourceLocation? = null, val hidePolicy: Boolean = false)
+data class RuleAttribution(
+    val description: String, val policy: String, val location: SourceLocation? = null, val hidePolicy: Boolean = false,
+    private val domains: Map<String, IndexedValue<RuleAttribution>> = emptyMap(),
+    private val matchSuffix: Boolean = false
+) {
+    /** The first matching source line wins, even when a later suffix is more specific. */
+    fun forHost(host: String): RuleAttribution {
+        if (domains.isEmpty()) return this
+        var name = host.trimEnd('.').lowercase(java.util.Locale.ROOT)
+        if (name.any { it.code > 127 }) name = RuleHosts.normalize(name) ?: return this
+        var best = domains[name]
+        if (matchSuffix) {
+            while ('.' in name) {
+                name = name.substringAfter('.')
+                val parent = domains[name] ?: continue
+                if (best == null || parent.index < best.index) best = parent
+            }
+        }
+        return best?.value ?: this
+    }
+}
 data class CompileResult(val json: String?, val diagnostics: List<Diagnostic>, val ruleSources: Map<String, SourceLocation> = emptyMap(), val ruleAttributions: Map<Int, RuleAttribution> = emptyMap()) {
     val canActivate: Boolean get() = json != null && diagnostics.none { it.severity == Severity.ERROR }
 }

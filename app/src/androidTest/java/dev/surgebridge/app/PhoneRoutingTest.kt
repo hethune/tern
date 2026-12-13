@@ -63,9 +63,10 @@ class PhoneRoutingTest {
                     it.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     vm = ViewModelProvider(it)[BridgeViewModel::class.java]
                 }
+                scene.onActivity { vm.loadApps() }
                 await("probe discovery") { !vm.screen.value.busy && vm.screen.value.apps.count { it.packageName in setOf("dev.surgebridge.probe.alpha","dev.surgebridge.probe.beta") } == 2 }
                 fun import(file: File) {
-                    val previous = vm.screen.value.profiles.map { it.id }.toSet()
+                    val previous = ProfileStore(app).list().map { it.id }.toSet()
                     runBlocking { vm.importFile(Uri.fromFile(file)).join() }
                     val selected = requireNotNull(vm.screen.value.selected)
                     check(selected.id !in previous) { "Import failed" }

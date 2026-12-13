@@ -9,6 +9,7 @@ import android.os.Bundle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.ReportDrawnWhen
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -81,6 +82,14 @@ class MainActivity : ComponentActivity() {
 @Composable private fun BridgeApp(page: Page, homeVisit: Int, onNavigate: (Page) -> Unit, vm: BridgeViewModel = viewModel()) {
     val state by vm.screen.collectAsStateWithLifecycle()
     val runtime by vm.runtime.collectAsStateWithLifecycle()
+    ReportDrawnWhen { !state.busy }
+    LaunchedEffect(page) {
+        when (page) {
+            Page.Apps, Page.Traffic -> vm.loadApps()
+            Page.Profiles -> vm.loadProfiles()
+            Page.Home -> Unit
+        }
+    }
     BackHandler(enabled = page != Page.Home) { onNavigate(Page.Home) }
     var replacement by rememberSaveable { mutableStateOf(false) }
     var resourceReference by rememberSaveable { mutableStateOf("") }
@@ -349,7 +358,7 @@ private val Ipv6Mode.label: String get() = when (this) {
     var editing by remember(state.selected?.id) { mutableStateOf<RuleSubject?>(null) }
     val profile = state.profile
     val editable = state.canEditRules(runtime)
-    val processes = profile?.rules.orEmpty().filter { it.condition.type == "PROCESS-NAME" }
+    val processes = remember(profile) { profile?.rules.orEmpty().filter { it.condition.type == "PROCESS-NAME" } }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { Text("App 分流", style = MaterialTheme.typography.titleLarge) }
         item { Text("规则分流模式下，App 规则优先于域名规则。") }
@@ -365,6 +374,7 @@ private val Ipv6Mode.label: String get() = when (this) {
         }
         item { OutlinedTextField(query, onValueChange = { query = it }, label = { Text("搜索应用或包名") }, modifier = Modifier.fillMaxWidth()) }
         item { Row { Checkbox(showSystem, onCheckedChange = { showSystem = it }); Text("显示系统应用", modifier = Modifier.padding(top = 12.dp)) } }
+        if (state.appsLoading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         items(state.apps.filter { (showSystem || !it.system) && (it.label.contains(query, true) || it.packageName.contains(query, true)) }, key = { it.packageName }) { installed ->
             ElevatedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
                 Text(installed.label, fontWeight = FontWeight.Bold)

@@ -5,7 +5,7 @@ Android 10+ 原生代理客户端：导入 Surge 配置，按域名、IP 和 And
 
 ## 当前状态
 
-已生成 [Android 调试 APK](app/build/outputs/apk/debug/app-debug.apk)，支持 arm64-v8a 和 x86_64。Android 15 arm64 模拟器已实测从系统文件选择器导入配置、授权 VPN、按域名和 App 分流、运行中切换到 Shadowsocks，以及断开后恢复联网。
+Pixel 等 64 位 ARM 手机使用 [ARM64 日用版](app/build/outputs/apk/daily/app-daily.apk)。[Android 调试 APK](app/build/outputs/apk/debug/app-debug.apk)，支持 arm64-v8a 和 x86_64。Android 15 arm64 模拟器已实测从系统文件选择器导入配置、授权 VPN、按域名和 App 分流、运行中切换到 Shadowsocks，以及断开后恢复联网。
 Android 16 的 Pixel 9 Pro 已验证真实配置的 Shadowsocks HTTPS 出口、域名规则和按 App 分流。本机回环服务验证了 Shadowsocks、VMess、Trojan、HTTP(S) 和 SOCKS5 数据传输。
 可在[验证记录](docs/VALIDATION.md)查看各层的实测结果、设备环境和未覆盖项，在[兼容清单](docs/COMPATIBILITY.md)查看导入限制。
 
@@ -26,8 +26,8 @@ AGP **8.7.3**、Gradle **8.9**、Compose BOM **2024.12.01**、Gson **2.11.0**。
 并能访问 Maven、Google Maven、GitHub 和 Go 模块仓库。
 `ANDROID_HOME` 和 `ANDROID_NDK_HOME` 指向各自安装路径。
 
-完整构建可运行 `./scripts/build-apk.sh`。脚本识别 Homebrew 安装的工具链，
-完成下列步骤后检查 APK 签名、两种 ABI 的内核库和 GeoIP 清单，并输出 SHA-256。
+手机日用版运行 `./scripts/build-apk.sh daily`，通用调试版运行 `./scripts/build-apk.sh`。脚本识别 Homebrew 安装的工具链，
+完成下列步骤后检查 APK 签名、所选架构、16 KiB 对齐和 GeoIP 清单，并输出 SHA-256。
 
 ```sh
 ./scripts/doctor.sh
@@ -47,8 +47,7 @@ python3 scripts/prepare-geoip.py
 GeoIP 数据固定在 `geoip.lock.json` 中，包含上游提交和 238 个国家规则集的 SHA-256。构建脚本按锁文件校验本地资源。
 未打包 GeoIP 的构建不能启用包含 GEOIP 规则的配置，其他配置不依赖该数据。
 
-APK 输出：`app/build/outputs/apk/debug/app-debug.apk`，包含 arm64 与 x86_64。
-这是开发签名版本。Release 签名密钥由使用者单独提供，不放入仓库。
+已有内核与资源时，运行 `./gradlew :app:assembleDaily` 生成 `app/build/outputs/apk/daily/app-daily.apk`。日用版只打包 arm64-v8a，启用 R8 和资源压缩，直接从 APK 加载原生库。调试版 `app/build/outputs/apk/debug/app-debug.apk` 同时包含 arm64-v8a 和 x86_64。两者使用本机相同的开发签名，便于覆盖升级。对外发布使用独立的 Release 签名。
 
 ## 使用流程
 

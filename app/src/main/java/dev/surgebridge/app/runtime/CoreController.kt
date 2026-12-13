@@ -52,6 +52,11 @@ object CoreController {
         val ipv6Mode: Ipv6Mode = Ipv6Mode.AUTO)
     private val requests = ConcurrentHashMap<String, StartRequest>()
     private val secrets = linkedSetOf<String>()
+    private val assignment = Regex("(?i)(password|uuid|username|ca-p12|ca-passphrase|token|secret)([\\\"']?\\s*[:=]\\s*)([^,\\s}]+)")
+    private val urlCredentials = Regex("(https?://)[^/@\\s]+:[^/@\\s]+@")
+    private val querySecret = Regex("([?&](?:token|key|secret|auth)=)[^&\\s]+", RegexOption.IGNORE_CASE)
+    private var redactions = emptyList<Pair<String, Regex?>>()
+    private val secretKeys = setOf("password", "uuid", "username", "token", "secret", "private_key")
     private val terminalColors = Regex("\u001B\\[[0-9;]*m")
     private val mutableState = MutableStateFlow(CoreState())
     private val mutableFamilyStatus = MutableStateFlow(FamilyStatus())
@@ -140,27 +145,31 @@ object CoreController {
         mutableState.value = CoreState(status, name, safe, mode, globalTarget)
         if (safe.isNotBlank()) log(safe)
     }
-    @Synchronized private fun rememberSecrets(json: String) {
+    @Synchronized internal fun rememberSecrets(json: String) {
         fun scan(value: Any?) {
             when (value) {
                 is JSONObject -> value.keys().forEach { key ->
                     val child = value.opt(key)
-                    if (key.lowercase() in setOf("password", "uuid", "username", "token", "secret", "private_key")) {
+                    if (key.lowercase() in secretKeys) {
                         (child as? String)?.takeIf { it.isNotEmpty() }?.let(secrets::add)
                     } else scan(child)
                 }
                 is JSONArray -> (0 until value.length()).forEach { scan(value.opt(it)) }
             }
         }
+        val before = secrets.size
         runCatching { scan(JSONObject(json)) }
+        if (secrets.size != before) redactions = secrets.sortedByDescending { it.length }.map { secret ->
+            secret to if (secret.length >= 6) null else Regex("(?<![A-Za-z0-9])" + Regex.escape(secret) + "(?![A-Za-z0-9])")
+        }
     }
     @Synchronized internal fun sanitize(message: String): String {
         // Native config diagnostics can contain credentials; never retain assignment values or URL auth.
-        var safe = terminalColors.replace(message, "").replace(Regex("(?i)(password|uuid|username|ca-p12|ca-passphrase|token|secret)([\\\"']?\\s*[:=]\\s*)([^,\\s}]+)"), "$1$2[redacted]")
-            .replace(Regex("(https?://)[^/@\\s]+:[^/@\\s]+@"), "$1[redacted]@")
-            .replace(Regex("([?&](?:token|key|secret|auth)=)[^&\\s]+", RegexOption.IGNORE_CASE), "$1[redacted]")
-        secrets.sortedByDescending { it.length }.forEach { secret ->
-            safe = if (secret.length >= 6) safe.replace(secret, "[redacted]") else safe.replace(Regex("(?<![A-Za-z0-9])" + Regex.escape(secret) + "(?![A-Za-z0-9])"), "[redacted]")
+        var safe = terminalColors.replace(message, "").replace(assignment, "$1$2[redacted]")
+            .replace(urlCredentials, "$1[redacted]@")
+            .replace(querySecret, "$1[redacted]")
+        redactions.forEach { (secret, shortPattern) ->
+            safe = if (shortPattern == null) safe.replace(secret, "[redacted]") else safe.replace(shortPattern, "[redacted]")
         }
         return safe
     }

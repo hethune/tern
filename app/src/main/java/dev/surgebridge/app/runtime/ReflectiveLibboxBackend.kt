@@ -1,6 +1,10 @@
 package dev.surgebridge.app.runtime
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import android.net.*
 import android.os.Process
 import android.os.CancellationSignal
@@ -14,6 +18,7 @@ import java.lang.reflect.Proxy
 import java.net.InetSocketAddress
 import java.net.NetworkInterface as JavaInterface
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
@@ -77,6 +82,9 @@ internal class ReflectiveLibboxBackend(
             val value = args[i]
             if (value is Number) when (types[i]) { java.lang.Integer.TYPE -> value.toInt(); java.lang.Long.TYPE -> value.toLong(); java.lang.Short.TYPE -> value.toShort(); else -> value } else value
         }
+        // Keep overloaded methods together. The generated private proxies expose public interfaces.
+        private val methods = ConcurrentHashMap<Class<*>, Map<String, List<java.lang.reflect.Method>>>()
+
         private fun invoke(receiver: Any, name: String, vararg args: Any?): Any? {
             // gomobile returns non-public proxy classes for Go-owned interface values.
             // Invoke their public interface methods so Java access checks succeed on ART.
@@ -84,7 +92,10 @@ internal class ReflectiveLibboxBackend(
                 if (java.lang.reflect.Modifier.isPublic(actual.modifiers)) actual
                 else actual.interfaces.firstOrNull { it.name.startsWith(PREFIX) } ?: actual
             }
-            val method = type.methods.firstOrNull { it.name.equals(name, true) && matches(it.parameterTypes, args) }
+            val candidates = methods.computeIfAbsent(type) { owner ->
+                owner.methods.groupBy { it.name.lowercase() }
+            }[name.lowercase()]
+            val method = candidates?.firstOrNull { matches(it.parameterTypes, args) }
                 ?: error("Incompatible native method: ${type.simpleName}.$name")
             return try { method.invoke(if (receiver is Class<*>) null else receiver, *convert(method.parameterTypes, args)) }
             catch (e: InvocationTargetException) { throw nativeError(e) }
@@ -114,6 +125,13 @@ internal class ReflectiveLibboxBackend(
         }
         private fun strings(values: List<String>): Any = iterator("StringIterator", values)
     }
+    private val packagesByUid = mutableMapOf<Int, List<String>>()
+    private val packageChanges = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            synchronized(packagesByUid) { packagesByUid.clear() }
+        }
+    }
+    private var watchingPackages = false
     private val connectivity = service.getSystemService(ConnectivityManager::class.java)
     private val probeLifetime = ReentrantReadWriteLock()
     @Volatile private var prober: Any? = null
@@ -136,6 +154,15 @@ internal class ReflectiveLibboxBackend(
             else -> throw UnsupportedOperationException("Unknown native service callback: $name")
         } }
         try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_PACKAGE_ADDED)
+                addAction(Intent.ACTION_PACKAGE_REMOVED)
+                addAction(Intent.ACTION_PACKAGE_REPLACED)
+                addAction(Intent.ACTION_PACKAGE_CHANGED)
+                addDataScheme("package")
+            }
+            ContextCompat.registerReceiver(service, packageChanges, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            watchingPackages = true
             val native = construct("CommandServer", handler, platform)
             server = native
             invoke(native, "start")
@@ -216,14 +243,17 @@ internal class ReflectiveLibboxBackend(
                 val process = get(connection, "ProcessInfo")
                 val packages = process?.let { iterate(invoke(it, "packageNames")).map(Any::toString) }.orEmpty()
                 val uid = process?.let { (get(it, "UserID") as Number).toInt().takeIf { value -> value >= 0 } }
+                val domain = string("Domain")
+                val destination = string("Destination")
                 val attribution = ruleAttributions[number("RuleOrdinal").toInt() - 1]
+                    ?.forHost(domain.ifBlank { destination.substringBeforeLast(':', destination) })
                 val blocked = string("OutboundType") == "block"
                 val outbound = string("Outbound")
                 val chain = iterate(invoke(connection, "chain")).map(Any::toString)
                 val path = chain.asReversed().filterNot { attribution?.hidePolicy == true && it == attribution.policy }
                     .ifEmpty { listOfNotNull(outbound.takeIf(String::isNotBlank)) }
                 val closedAt = number("ClosedAt").takeIf { it > 0 }
-                val record = CoreController.ConnectionRecord(id, packages, string("Destination"), string("Domain"), string("Network"),
+                val record = CoreController.ConnectionRecord(id, packages, destination, domain, string("Network"),
                     attribution?.description ?: string("Rule"), outbound, chain,
                     number("UplinkTotal"), number("DownlinkTotal"), type == 2 || closedAt != null, number("CreatedAt"), closedAt,
                     uid, blocked, attribution?.location?.forDisplay(), attribution?.policy?.takeUnless { attribution.hidePolicy }
@@ -254,6 +284,10 @@ internal class ReflectiveLibboxBackend(
         }
         runCatching { server?.let { invoke(it, "close") } }; server = null
         stopMonitor()
+        if (watchingPackages) {
+            service.unregisterReceiver(packageChanges)
+            watchingPackages = false
+        }
     }
     private fun platformCall(name: String, args: Array<out Any?>): Any? = when (name) {
         "useplatformautodetectinterfacecontrol" -> true
@@ -318,7 +352,10 @@ internal class ReflectiveLibboxBackend(
         val uid = connectivity.getConnectionOwnerUid((args[0] as Number).toInt(),
             InetSocketAddress(args[1] as String, (args[2] as Number).toInt()), InetSocketAddress(args[3] as String, (args[4] as Number).toInt()))
         check(uid != Process.INVALID_UID) { "Connection owner is unknown" }
-        val packages = service.packageManager.getPackagesForUid(uid)?.toList().orEmpty()
+        val packages = synchronized(packagesByUid) {
+            packagesByUid[uid] ?: service.packageManager.getPackagesForUid(uid)?.toList()
+                ?.also { if (it.isNotEmpty()) packagesByUid[uid] = it }.orEmpty()
+        }
         return construct("ConnectionOwner").also {
             set(it, "UserId", uid); set(it, "UserName", packages.firstOrNull().orEmpty())
             invoke(it, "setAndroidPackageNames", strings(packages))

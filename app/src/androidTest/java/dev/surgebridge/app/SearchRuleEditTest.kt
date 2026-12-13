@@ -105,6 +105,7 @@ class SearchRuleEditTest {
             ActivityScenario.launch(MainActivity::class.java).use { scene ->
                 lateinit var vm: BridgeViewModel
                 scene.onActivity { vm = ViewModelProvider(it)[BridgeViewModel::class.java] }
+                scene.onActivity { vm.loadApps() }
                 until("profile list loaded") { !vm.screen.value.busy && vm.screen.value.apps.any { it.packageName == pkg } }
                 val original = vm.screen.value.selected
                 // Preserve the user's routing for unrelated traffic while testing on a handset.

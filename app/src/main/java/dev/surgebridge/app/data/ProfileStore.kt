@@ -26,10 +26,11 @@ data class SavedProfile(
 data class CachedResource(val text: String, val fetchedAt: Long)
 
 /** One atomically replaced, encrypted document per profile. Never persist compiled JSON. */
-class ProfileStore(context: Context) {
+class ProfileStore(private val context: Context) {
     companion object { private val lock = Any() }
-    private val directory = File(context.noBackupFilesDir, "profiles").apply { mkdirs() }
-    private val gson = Gson()
+    private val directory by lazy { File(context.noBackupFilesDir, "profiles").apply { mkdirs() } }
+    private val selection by lazy { context.getSharedPreferences("profile-selection", Context.MODE_PRIVATE) }
+    private val gson by lazy { Gson() }
     private val alias = "surgebridge.profiles.v1"
     private fun key(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -41,6 +42,17 @@ class ProfileStore(context: Context) {
     }
     fun list(): List<SavedProfile> = synchronized(lock) { directory.listFiles().orEmpty()
         .filter { it.extension == "enc" }.map { read(it.nameWithoutExtension) }.sortedByDescending { it.updatedAt } }
+
+    /** Only the opaque local ID is cached. Older installations have no selection hint. */
+    fun initial(activeId: String?): SavedProfile? = synchronized(lock) {
+        val preferred = listOfNotNull(activeId, selection.getString("selected", null))
+            .firstOrNull { validId.matches(it) && path(it).isFile }
+        if (preferred != null) read(preferred) else list().firstOrNull()
+    }
+
+    fun rememberSelection(id: String) {
+        if (selection.getString("selected", null) != id) selection.edit().putString("selected", id).apply()
+    }
 
     fun read(id: String): SavedProfile = synchronized(lock) {
         val bytes = AtomicFile(path(id)).readFully()
@@ -64,8 +76,9 @@ class ProfileStore(context: Context) {
     fun compareAndSave(expected: SavedProfile, replacement: SavedProfile): Boolean = synchronized(lock) {
         if (read(expected.id) != expected) false else { save(replacement); true }
     }
+    private val validId = Regex("[a-zA-Z0-9-]{1,80}")
     private fun path(id: String): File {
-        require(id.matches(Regex("[a-zA-Z0-9-]{1,80}")))
+        require(validId.matches(id))
         return File(directory, "$id.enc")
     }
 }

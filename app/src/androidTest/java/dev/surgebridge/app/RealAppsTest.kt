@@ -60,7 +60,9 @@ class RealAppsTest {
                 }
             }
             waitFor("Saved profile unavailable") { vm.screen.value.selected!=null && !vm.screen.value.busy }
-            require(vm.screen.value.selected?.name == "surge-20230504.conf")
+            val expectedName = InstrumentationRegistry.getArguments().getString("expectedProfile")
+            if (expectedName != null) require(vm.screen.value.selected?.name == expectedName)
+            check(vm.screen.value.compiled != null) { "Selected profile is not ready" }
             require(VpnService.prepare(ctx)==null) { "User VPN consent required" }
             val profile=requireNotNull(vm.screen.value.profile)
             val overrides=requireNotNull(vm.screen.value.selected).overrides

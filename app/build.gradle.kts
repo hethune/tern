@@ -11,16 +11,36 @@ android {
         applicationId = "dev.surgebridge.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.3.0"
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        versionCode = 5
+        versionName = "0.4.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
-    buildTypes { release { isMinifyEnabled = false } }
+    buildTypes {
+        val universalAbis = listOf("arm64-v8a", "x86_64")
+        debug { ndk { abiFilters += universalAbis } }
+        release { ndk { abiFilters += universalAbis } }
+        create("daily") {
+            // In-place upgrades of the existing local install require the same signing key.
+            signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false
+            ndk { abiFilters += "arm64-v8a" }
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
     packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+}
+androidComponents {
+    onVariants(selector().withBuildType("daily")) { variant ->
+        // Compression is opt-in for size comparisons. Default to loading directly from the APK.
+        variant.packaging.jniLibs.useLegacyPackaging.set(
+            providers.gradleProperty("ternCompressNative").map { it.toBooleanStrict() }.orElse(false)
+        )
+    }
 }
 dependencies {
     implementation(project(":core"))

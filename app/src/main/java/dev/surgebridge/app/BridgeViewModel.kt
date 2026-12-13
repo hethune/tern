@@ -3,6 +3,7 @@ package dev.surgebridge.app
 import android.app.Application
 import android.content.pm.ApplicationInfo
 import android.net.Uri
+import android.os.Trace
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -11,13 +12,18 @@ import dev.surgebridge.app.data.*
 import dev.surgebridge.app.runtime.CoreController
 import dev.surgebridge.core.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.File
+
+private inline fun <T> measured(section: String, block: () -> T): T {
+    Trace.beginSection(section)
+    return try { block() } finally { Trace.endSection() }
+}
 
 data class InstalledApp(val label: String, val packageName: String, val uid: Int, val system: Boolean)
 data class ScreenState(
@@ -30,6 +36,7 @@ data class ScreenState(
     val ruleAttributions: Map<Int, RuleAttribution> = emptyMap(),
     val globalTargets: List<String> = emptyList(),
     val apps: List<InstalledApp> = emptyList(),
+    val appsLoading: Boolean = true,
     val busy: Boolean = false,
     val message: String = ""
 )
@@ -38,7 +45,10 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     private val app = application
     private val store = ProfileStore(app)
     private val mutex = Mutex()
-    private val mutable = MutableStateFlow(ScreenState())
+    private val mutable = MutableStateFlow(ScreenState(busy = true))
+    private val geoip = GeoipAssets(app)
+    private var compiledFrom: SavedProfile? = null
+    private var appScan: Job? = null
     val screen = mutable.asStateFlow()
     val runtime = CoreController.state
     val logs = CoreController.logs
@@ -60,18 +70,41 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
     init {
-        ResourceUpdateWorker.schedule(app)
-        work {
+        val home = work {
             CoreController.initializeTrafficAccounting(app)
-            val all = store.list()
-            val pm = app.packageManager
-            val installed = pm.getInstalledApplications(0).filter { it.packageName != app.packageName }.map {
-                InstalledApp(pm.getApplicationLabel(it).toString(), it.packageName, it.uid,
-                    it.flags and ApplicationInfo.FLAG_SYSTEM != 0)
-            }.sortedBy { it.label.lowercase() }
-            mutable.value = mutable.value.copy(profiles = all, apps = installed)
-            (all.firstOrNull { it.id == CoreController.activeProfileId } ?: all.firstOrNull())?.let { load(it) }
+            val selected = measured("Tern.readSelectedProfile") { store.initial(CoreController.activeProfileId) }
+            selected?.let { load(it) }
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            home.join()
+            ResourceUpdateWorker.schedule(app)
+        }
+    }
+
+    fun loadApps() {
+        if (appScan?.isActive == true || mutable.value.apps.isNotEmpty()) return
+        appScan = viewModelScope.launch {
+            val installed = withContext(Dispatchers.IO) {
+                measured("Tern.installedApps") {
+                    val pm = app.packageManager
+                    try {
+                        pm.getInstalledApplications(0).filter { it.packageName != app.packageName }.map {
+                            InstalledApp(pm.getApplicationLabel(it).toString(), it.packageName, it.uid,
+                                it.flags and ApplicationInfo.FLAG_SYSTEM != 0)
+                        }.sortedBy { it.label.lowercase() }
+                    } catch (_: Exception) { null }
+                }
+            }
+            mutex.withLock {
+                val state = mutable.value
+                mutable.value = state.copy(apps = installed.orEmpty(), appsLoading = false,
+                    message = if (installed == null) "无法读取应用列表，请重新打开 App 页。" else state.message)
+            }
+        }
+    }
+
+    fun loadProfiles() = work {
+        mutable.value = mutable.value.copy(profiles = store.list())
     }
 
     fun importFile(uri: Uri, replace: Boolean = false) = work {
@@ -110,10 +143,14 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
     fun setAppPolicy(packageName: String, policy: String?, expectedProfileId: String? = screen.value.selected?.id,
                      onApplied: () -> Unit = {}) = editOverrides(expectedProfileId, onApplied) { overrides ->
-        val apps = mutable.value.apps
-        val target = apps.firstOrNull { it.packageName == packageName }
-            ?: throw RuleEditError("找不到此应用，请重新搜索。")
-        val siblings = apps.filter { it.uid == target.uid }.map { it.packageName }.toSet()
+        // Recheck UID membership at commit time, even if the app list is still loading.
+        val pm = app.packageManager
+        val uid = try { pm.getApplicationInfo(packageName, 0).uid }
+            catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                throw RuleEditError("找不到此应用，请重新搜索。")
+            }
+        val siblings = pm.getPackagesForUid(uid).orEmpty().filterNot { it == app.packageName }.toSet()
+        if (packageName !in siblings) throw RuleEditError("应用已更改，请重新搜索。")
         val remaining = overrides.apps.filter { it.packageName !in siblings }
         overrides.copy(apps = if (policy == null) remaining else remaining + siblings.map { AppOverride(it, policy) })
     }
@@ -174,8 +211,9 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         val compiled = if (liveProfile == candidate.profile && liveOverrides == storedOverrides) candidate.compiled
             else ProfileCompiler().compile(liveProfile, liveOverrides)
         val config = prepareGeoip(compiled.json ?: throw RuleEditError("当前连接的配置不支持这个出口。"), selected.id)
-        if (CoreController.checkConfig(app, config).isFailure) throw RuleEditError("内核校验失败，${label}未保存。")
         if (running) {
+            // The service validates the final tunnel config before touching the current engine.
+            CoreController.rememberSecrets(config)
             val request = CoreController.StartRequest(config, selected.name, liveProfile, liveOverrides.mode,
                 liveOverrides.globalTarget, compiled.ruleAttributions, selected.id, liveProfile.effectiveIpv6Mode(liveOverrides))
             if (!requireNotNull(service).applyRules(request, familyOnly, commit)) {
@@ -183,11 +221,14 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                     "${label}应用失败，原配置正在运行。" else "${label}应用失败，VPN 已停止。")
             }
         } else {
+            if (CoreController.checkConfig(app, config).isFailure) throw RuleEditError("内核校验失败，${label}未保存。")
             if (runtime.value.status != status) throw RuleEditError("连接状态已改变，请重试。")
             commit()
         }
         val displayed = candidate.saved.copy(overrides = liveOverrides)
         show(candidate.copy(saved = displayed, profile = liveProfile, compiled = compiled), refreshList = true)
+        // A running session can intentionally use different resources from the saved snapshot.
+        if (liveProfile != candidate.profile || liveOverrides != storedOverrides) compiledFrom = null
         val message = when {
             !familyOnly && liveOverrides.mode != RoutingMode.RULE_BASED -> "规则已保存，切回规则分流后生效。"
             running -> "${label}已应用。"
@@ -229,7 +270,8 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         val saved = store.saveRouting(record.id, mode, selectedTarget)
         if (status == CoreController.Status.RUNNING) {
             // A running VPN keeps its imported revision until reconnect.
-            mutable.value = state.copy(selected = record.copy(overrides = saved.overrides), profiles = store.list())
+            compiledFrom = null
+            mutable.value = state.copy(selected = record.copy(overrides = saved.overrides), profiles = refreshedProfiles(saved))
         } else load(saved)
     }
     fun retryModeReconnect() = work {
@@ -237,15 +279,14 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
     fun connect() = work {
         // Include successfully validated background resource updates on the next connection.
-        mutable.value.selected?.let { load(store.read(it.id)) }
+        mutable.value.selected?.let { selected ->
+            val latest = measured("Tern.readSelectedProfile") { store.read(selected.id) }
+            if (latest != compiledFrom) load(latest)
+        }
         val s = mutable.value
         val text = s.compiled ?: error("配置尚未通过兼容检查")
         val selected = requireNotNull(s.selected)
         val config = prepareGeoip(text, selected.id)
-        CoreController.checkConfig(app, config).onFailure { error ->
-            mutable.value = mutable.value.copy(message = "内核配置检查失败：" + error.message.orEmpty())
-            return@work
-        }
         CoreController.start(app, config, selected.name, s.profile, mode = selected.overrides.mode,
             globalTarget = selected.overrides.globalTarget, ruleAttributions = s.ruleAttributions, profileId = selected.id,
             ipv6Mode = requireNotNull(s.profile).effectiveIpv6Mode(selected.overrides))
@@ -274,7 +315,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun load(record: SavedProfile, refresh: Boolean = false, persist: Boolean = false, rejectErrors: Boolean = false) {
-        val prepared = prepare(record, refresh, stamp = persist)
+        val prepared = measured("Tern.prepareProfile") { prepare(record, refresh, stamp = persist) }
         if ((refresh || rejectErrors) && prepared.hasErrors) {
             mutable.value = mutable.value.copy(message = "更新未通过检查，保留旧配置和缓存。", candidateDiagnostics = prepared.diagnostics)
             return
@@ -284,9 +325,14 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         show(prepared, refreshList = write)
     }
 
+    private fun refreshedProfiles(saved: SavedProfile): List<SavedProfile> =
+        (mutable.value.profiles.filterNot { it.id == saved.id } + saved).sortedByDescending { it.updatedAt }
+
     private fun show(prepared: Prepared, refreshList: Boolean) {
+        store.rememberSelection(prepared.saved.id)
+        compiledFrom = prepared.saved.takeIf { !prepared.hasErrors && prepared.compiled.json != null }
         mutable.value = mutable.value.copy(
-            profiles = if (refreshList) store.list() else mutable.value.profiles,
+            profiles = if (refreshList) refreshedProfiles(prepared.saved) else mutable.value.profiles,
             selected = prepared.saved, profile = prepared.profile, diagnostics = prepared.diagnostics, candidateDiagnostics = emptyList(),
             ruleAttributions = prepared.compiled.ruleAttributions,
             compiled = prepared.compiled.json?.takeIf { prepared.diagnostics.none { d -> d.severity == Severity.ERROR } },
@@ -294,19 +340,15 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             message = (prepared.failures + listOfNotNull(if (prepared.corrected) "原全局代理已从配置移除，已恢复规则模式。" else null)).distinct().joinToString("；")
         )
     }
-    private fun prepareGeoip(config: String, profileId: String): String {
+    private fun prepareGeoip(config: String, profileId: String): String = measured("Tern.prepareGeoip") {
         val root = JsonParser.parseString(config).asJsonObject
         root.getAsJsonObject("experimental").getAsJsonObject("cache_file").addProperty("cache_id", "surgebridge-profile/$profileId")
         root.getAsJsonObject("route")?.getAsJsonArray("rule_set")?.forEach { entry ->
             val obj = entry.asJsonObject
             if (obj.get("type")?.asString == "local") {
-                val name = File(obj.get("path").asString).name
-                require(name.matches(Regex("geoip-[a-z]{2}\\.srs")))
-                val target = File(app.noBackupFilesDir, name)
-                app.assets.open("geoip/$name").use { input -> target.outputStream().use { input.copyTo(it) } }
-                obj.addProperty("path", target.absolutePath)
+                obj.addProperty("path", geoip.materialize(obj.get("path").asString.substringAfterLast('/')).absolutePath)
             }
         }
-        return root.toString()
+        root.toString()
     }
 }

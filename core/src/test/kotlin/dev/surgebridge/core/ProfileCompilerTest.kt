@@ -66,6 +66,23 @@ class ProfileCompilerTest {
         assertTrue(result.diagnostics.any { it.code == "CIDR_NORMALIZED" })
     }
 
+    @Test fun conditionalLookupCannotSuppressTheFirstUnconditionalLookup() {
+        val guarded = Condition("AND", children = listOf(Condition("DOMAIN", "local.example"), Condition("IP-CIDR", "10.0.0.0/8")))
+        val result = ProfileCompiler().compile(profile(
+            Rule(guarded, "DIRECT"),
+            Rule(Condition("GEOIP", "CN"), "DIRECT", listOf("no-resolve")),
+            Rule(Condition("IP-CIDR", "192.0.2.0/24"), "DIRECT"),
+            Rule(Condition("GEOIP", "US"), ss.name),
+            Rule(guarded, "REJECT"),
+            Rule(Condition("IP-CIDR6", "2001:db8::/32"), ss.name)
+        ))
+        val rules = routeRules(json(result))
+        val lookups = rules.withIndex().filter { it.value["action"].asString == "resolve" }
+        assertEquals(listOf(1, 4), lookups.map { it.index })
+        assertTrue(lookups.first().value.has("domain"))
+        assertEquals(setOf("action"), lookups.last().value.keySet())
+    }
+
     @Test fun logicalDnsGuardPreservesShortCircuit() {
         val expression = Condition("OR", children = listOf(Condition("DOMAIN", "local.example"), Condition("IP-CIDR", "10.0.0.0/8")))
         val rules = routeRules(json(ProfileCompiler().compile(profile(Rule(expression, ss.name)))))
